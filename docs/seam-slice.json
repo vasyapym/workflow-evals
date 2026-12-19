@@ -1,0 +1,55 @@
+{
+  "agent_active_ms": 11312,
+  "agent_active_s": 11.312,
+  "anchor_method": "exact marker substring in session_part.state.input.command; boundaries at tool time.ran",
+  "anchors": {
+    "close": {
+      "call_id": "call_f0970d47d2ad404e8fbbe58e",
+      "message_id": "msg_28dd4d5080010DfVH9IfZZnUd1",
+      "ordinal": 1,
+      "ran_ms": 1797675868422,
+      "status": "running"
+    },
+    "open": {
+      "call_id": "call_c59401c6c1164c1f9865b7b1",
+      "message_id": "msg_28dd4950f001muessYNu551pcX",
+      "ordinal": 1,
+      "ran_ms": 1797675857018,
+      "status": "running"
+    }
+  },
+  "assistant_intervals": 3,
+  "attempted_error_no_run": 0,
+  "business_tool_statuses": {
+    "completed": 2
+  },
+  "business_tools": 2,
+  "business_tools_with_unknown_status": 0,
+  "coverage": {
+    "anchors": "exact_scoped",
+    "assistant_in_progress_clipped": [
+      {
+        "clipped_to_right": true,
+        "message_id": "msg_28dd4d5080010DfVH9IfZZnUd1"
+      }
+    ],
+    "intervals": "partial",
+    "provisional": true,
+    "running_tools_clipped": [],
+    "unresolved_tool_intervals": []
+  },
+  "elapsed_ms": 11404,
+  "elapsed_s": 11.404,
+  "event": "close",
+  "left_ms": 1797675857018,
+  "measurement_calls_in_slice": 1,
+  "notes": [
+    "Tool intervals and assistant intervals are unioned, never summed.",
+    "Collector boundary calls are excluded from business_tools and shown as measurement_calls_in_slice.",
+    "The enclosing assistant message is still streaming at close; its interval is clipped to the close boundary."
+  ],
+  "right_ms": 1797675868422,
+  "session_id": "ses_d7265cb5cffdrmRpoD9lBCMXQY",
+  "streaming_unstarted": 0,
+  "tool_intervals": 3
+}
