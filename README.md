@@ -70,6 +70,10 @@ When `orchestrate` evals are enabled (`weval enable orchestrate`), the skill cal
 
 `weval export --workflow <hunting|orchestrate> --out <directory> [--since ISO] [--until ISO]` writes two content-free files into the chosen directory: `<workflow>-receipts.md` (human-readable log, one section per closed root run/round with measures, effort and child summaries) and `<workflow>-receipts.json` (structured receipts + children). Receipts contain only opaque IDs, counts, timings, outcomes, dispositions and recovery/coverage metadata — no letters, message text, briefs, URLs or tool input/output. Export is explicit, not automatic; commit the directory yourself if you want it in git.
 
+## Per-round logs in the owner's vault
+
+On the new Mac, orchestrate sessions also keep one human-readable Markdown log per round in the owner's vault at `/Users/vasyapym/Documents/vasyapym-Vault/03-4_projects/logs/` (naming and contents in that folder's `README.md`). The log records the round's weval ID and boundary receipts alongside brief/reply paths, integration decisions and gates. It is orchestrator/owner-side only: the creative model is never told about weval/evals in a brief or reply.
+
 ## Operations
 
 Turn-on/off and full reversion instructions: `docs/operations.md`.
