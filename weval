@@ -370,6 +370,8 @@ def project_unit(con: sqlite3.Connection, unit_id: str) -> dict | None:
         "open_marker": op.get("open_marker"),
         "open_anchor": op.get("open_anchor"),
         "reference_key": op.get("reference_key"),
+        "profile_snapshot": op.get("profile_snapshot"),
+        "gates": op.get("gates"),
         "locator_key": op.get("locator_key"),
         "opened_at": open_row["observed_at"],
         "status": status,
@@ -1725,6 +1727,693 @@ def cmd_hunting(args: argparse.Namespace) -> dict:
     return handlers[args.hunting_cmd](args)
 
 
+# ---------- orchestrate vertical slice ----------
+
+ORCH_KINDS = ("design", "implementation", "investigation", "review", "other")
+ORCH_GATES = ("required", "none")
+ARRIVALS = ("paste", "owner_file", "other", "none")
+ACQUISITIONS = ("acquired", "capture_only", "failed", "degraded", "unknown")
+CONTRACTS = ("satisfied", "not_satisfied", "not_applicable", "unknown")
+RECOVERIES = ("none", "acquisition_retry", "marker_restore", "collapse_restore", "truncation_replace", "other", "unknown")
+AUTHORITIES = ("accepted", "candidate", "superseded", "unknown")
+DISPOSITIONS = ("used_as_is", "used_with_changes", "part_used", "not_used", "undecided")
+ORCH_OUTCOMES = ("delivered", "partial", "blocked", "abandoned", "unknown")
+GATE_RESULTS = ("passed", "failed", "not_run", "waived", "not_applicable", "unknown")
+
+
+def snapshot_profile(brief_path: Path) -> dict:
+    profile = brief_path.parent / "replies" / (brief_path.name + ".profile.json")
+    if not profile.is_file():
+        return {"present": False}
+    try:
+        obj = json.loads(profile.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"present": False, "error": "unreadable"}
+    required = obj.get("required_lines")
+    terminal = obj.get("terminal_line")
+    if not isinstance(required, list) or not all(isinstance(x, str) for x in required) or not isinstance(terminal, str):
+        return {"present": False, "error": "invalid"}
+    return {
+        "present": True,
+        "required_lines": list(required),
+        "terminal_line": terminal,
+        "version": obj.get("version"),
+    }
+
+
+def check_reply_against_profile(file_path: Path, snapshot: dict | None) -> dict | None:
+    if not snapshot or not snapshot.get("present"):
+        return None
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    lines = text.splitlines()
+    required = snapshot.get("required_lines", [])
+    passed = sum(1 for line in required if line in lines)
+    terminal = snapshot.get("terminal_line")
+    nonempty = [line for line in lines if line.strip()]
+    terminal_pass = bool(nonempty) and nonempty[-1] == terminal
+    return {
+        "required_total": len(required),
+        "required_passed": passed,
+        "terminal_pass": terminal_pass,
+        "source": "profile_snapshot",
+    }
+
+
+def checks_from_receipt(receipt: dict | None) -> dict | None:
+    if not isinstance(receipt, dict):
+        return None
+    checks = receipt.get("checks")
+    if not isinstance(checks, dict):
+        return None
+    req = checks.get("required_lines")
+    terminal = checks.get("terminal_line")
+    if not isinstance(req, list):
+        return None
+    req_passed = 0
+    for item in req:
+        if isinstance(item, dict) and item.get("pass") is True:
+            req_passed += 1
+    terminal_pass = terminal.get("pass") if isinstance(terminal, dict) else None
+    return {
+        "required_total": len(req),
+        "required_passed": req_passed,
+        "terminal_pass": terminal_pass,
+        "source": "source_json_checks",
+    }
+
+
+def contract_from_checks(checks: dict | None) -> str:
+    if checks is None:
+        return "unknown"
+    if checks.get("required_total") == checks.get("required_passed") and checks.get("terminal_pass") is True:
+        return "satisfied"
+    return "not_satisfied"
+
+
+def load_receipt_file(raw: str | None) -> tuple[dict | None, str | None]:
+    if not raw:
+        return None, None
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        return None, "missing"
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "unreadable"
+    if not isinstance(obj, dict):
+        return None, "invalid"
+    return obj, None
+
+
+def delivery_observations(con: sqlite3.Connection, delivery_id: str) -> list[dict]:
+    rows = con.execute(
+        "SELECT payload FROM events WHERE unit_id = ? AND kind = 'receive' ORDER BY seq",
+        (delivery_id,),
+    ).fetchall()
+    return [json.loads(r["payload"]) for r in rows]
+
+
+def derive_delivery_outcome(observations: list[dict], withdrawn: bool = False) -> str:
+    if withdrawn:
+        return "withdrawn"
+    if not observations:
+        return "unresolved"
+    accepted = [o for o in observations if o.get("authority") == "accepted"]
+    if not accepted:
+        return "unresolved"
+    usable = [
+        o for o in accepted
+        if o.get("acquisition") == "acquired" and o.get("contract") == "satisfied"
+    ]
+    if usable:
+        first_usable = usable[0]
+        first_index = observations.index(first_usable)
+        prior_bad = False
+        for idx, o in enumerate(observations[:first_index]):
+            if o.get("acquisition") in ("capture_only", "failed", "degraded") or o.get("contract") == "not_satisfied":
+                prior_bad = True
+                break
+        if first_usable.get("recovery") == "none" and not prior_bad:
+            return "clean"
+        return "recovered"
+    has_salvageable = any(
+        o.get("acquisition") in ("acquired", "capture_only", "degraded")
+        or o.get("contract") == "not_satisfied"
+        for o in accepted
+    )
+    if has_salvageable:
+        return "partial"
+    if any(o.get("acquisition") == "failed" for o in accepted):
+        return "lost"
+    return "unresolved"
+
+
+def orchestrate_measures(children: list[dict]) -> dict:
+    deliveries = [c for c in children if c.get("kind") == "delivery"]
+    handed_over = len(deliveries)
+    open_deliveries = 0
+    by_outcome = {name: 0 for name in ("clean", "recovered", "partial", "lost", "unresolved", "withdrawn")}
+    dispositions: dict[str, int] = {}
+    recovery_causes: dict[str, int] = {}
+    contributing = 0
+    for child in deliveries:
+        receipt = child.get("receipt")
+        if not receipt:
+            open_deliveries += 1
+            continue
+        outcome = receipt.get("acquisition_outcome") or receipt.get("facts", {}).get("delivery_outcome", "unknown")
+        if outcome in by_outcome:
+            by_outcome[outcome] += 1
+        disposition = receipt.get("disposition") or receipt.get("facts", {}).get("disposition", "undecided")
+        dispositions[disposition] = dispositions.get(disposition, 0) + 1
+        if receipt.get("contribution") is True or disposition in ("used_as_is", "used_with_changes", "part_used"):
+            contributing += 1
+        for observation in receipt.get("observations", []):
+            cause = observation.get("recovery", "unknown")
+            if cause not in ("none", "unknown"):
+                recovery_causes[cause] = recovery_causes.get(cause, 0) + 1
+    usable = by_outcome["clean"] + by_outcome["recovered"]
+    resolved = usable + by_outcome["partial"] + by_outcome["lost"]
+    return {
+        "handed_over": handed_over,
+        "open_deliveries": open_deliveries,
+        "by_outcome": by_outcome,
+        "usable": usable,
+        "resolved": resolved,
+        "clean": by_outcome["clean"],
+        "recovered": by_outcome["recovered"],
+        "partial": by_outcome["partial"],
+        "lost": by_outcome["lost"],
+        "unresolved": by_outcome["unresolved"] + open_deliveries,
+        "withdrawn": by_outcome["withdrawn"],
+        "usable_rate_of_handed_over": round(usable / handed_over, 4) if handed_over else None,
+        "clean_first_pass_rate": round(by_outcome["clean"] / handed_over, 4) if handed_over else None,
+        "usable_rate_of_resolved": round(usable / resolved, 4) if resolved else None,
+        "dispositions": dispositions,
+        "contributing_deliveries": contributing,
+        "recovery_causes": recovery_causes,
+    }
+
+
+def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
+    loc = locator_key(args.locator) if args.locator else "loc_" + uuid.uuid4().hex
+    activation_loc = loc if args.locator else None
+    enabled, reason = resolve_activation("orchestrate", args.on, args.off, activation_loc)
+    if not enabled:
+        return {"enabled": False, "workflow": "orchestrate", "action": "disabled", "reason": reason}
+    observed_at = now_iso()
+    open_anchor = find_self_anchor(args.session, "weval orchestrate open", args)
+    con = open_store()
+    try:
+        with transaction(con):
+            live = find_live_binding(con, "orchestrate", loc) if args.locator else None
+            if live:
+                unit = project_unit(con, live["unit_id"])
+                _, created = insert_event(
+                    con,
+                    unit_id=unit["unit_id"],
+                    parent_id=None,
+                    workflow="orchestrate",
+                    kind="resume" if unit["status"] == "suspended" else "attach",
+                    occurred_at=None,
+                    observed_at=observed_at,
+                    source="weval",
+                    operation_key=args.key or "resume:" + uuid.uuid4().hex,
+                    payload={
+                        "session_id": args.session,
+                        "open_anchor": open_anchor,
+                        "activation_reason": reason,
+                    },
+                )
+                attached = project_unit(con, unit["unit_id"])
+                return {
+                    "enabled": True,
+                    "workflow": "orchestrate",
+                    "action": "resumed" if unit["status"] == "suspended" else "attached",
+                    "round_id": unit["unit_id"],
+                    "unit_id": unit["unit_id"],
+                    "purpose": attached["purpose"],
+                    "gates": attached.get("gates"),
+                    "status": attached["status"],
+                    "reason": reason,
+                    "wrote": created,
+                    "anchor_captured": bool(open_anchor),
+                }
+            if not args.kind:
+                raise WevalError("--kind is required for a new round")
+            gates = args.gates or "none"
+            payload = {
+                "unit_kind": "round",
+                "purpose": args.kind,
+                "gates": gates,
+                "locator_key": loc,
+                "session_id": args.session,
+                "open_marker": None,
+                "open_anchor": open_anchor,
+            }
+            if args.key:
+                existing_row = event_by_key(con, args.key)
+                if existing_row is not None:
+                    if (
+                        existing_row["kind"] == "open"
+                        and existing_row["workflow"] == "orchestrate"
+                        and existing_row["parent_id"] is None
+                        and json.loads(existing_row["payload"]) == payload
+                    ):
+                        return {
+                            "enabled": True,
+                            "workflow": "orchestrate",
+                            "action": "duplicate_open_noop",
+                            "round_id": existing_row["unit_id"],
+                            "unit_id": existing_row["unit_id"],
+                            "purpose": args.kind,
+                            "gates": gates,
+                            "status": "open",
+                            "reason": reason,
+                            "wrote": False,
+                        }
+                    raise WevalError(f"conflicting duplicate operation key: {args.key}")
+            unit_id = "u_" + uuid.uuid4().hex[:16]
+            row, created = insert_event(
+                con,
+                unit_id=unit_id,
+                parent_id=None,
+                workflow="orchestrate",
+                kind="open",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=args.key or "open:" + uuid.uuid4().hex,
+                payload=payload,
+            )
+            real_unit_id = row["unit_id"]
+            con.execute(
+                "INSERT INTO bindings (workflow, locator_key, unit_id, created_at, active) VALUES (?,?,?,?,1) "
+                "ON CONFLICT(workflow, locator_key) DO UPDATE SET unit_id=excluded.unit_id, created_at=excluded.created_at, released_at=NULL, active=1",
+                ("orchestrate", loc, real_unit_id, observed_at),
+            )
+            return {
+                "enabled": True,
+                "workflow": "orchestrate",
+                "action": "opened",
+                "round_id": real_unit_id,
+                "unit_id": real_unit_id,
+                "purpose": args.kind,
+                "gates": gates,
+                "status": "open",
+                "reason": reason,
+                "wrote": created,
+                "anchor_captured": bool(open_anchor),
+            }
+    finally:
+        con.close()
+
+
+def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    brief_path = Path(args.brief).expanduser().resolve()
+    brief_key = "brief_" + hashlib.sha256(str(brief_path).encode("utf-8")).hexdigest()[:24]
+    profile = snapshot_profile(brief_path)
+    con = open_store()
+    try:
+        with transaction(con):
+            parent = project_unit(con, args.round)
+            if parent is None:
+                raise WevalError(f"round not found: {args.round}")
+            if parent["workflow"] != "orchestrate" or parent["kind"] != "round":
+                raise WevalError(f"unit is not an orchestrate round: {args.round}")
+            if parent["status"] in ("closed", "abandoned"):
+                raise WevalError(f"round is closed: {args.round}")
+            purpose = args.purpose or args.role or "consultation"
+            payload = {
+                "unit_kind": "delivery",
+                "purpose": purpose,
+                "session_id": args.session,
+                "open_marker": None,
+                "brief_key": brief_key,
+                "profile_snapshot": profile,
+                "role": args.role,
+                "model": args.model,
+                "channel": args.channel,
+                "parent_kind": "round",
+            }
+            if args.key:
+                existing_row = event_by_key(con, args.key)
+                if existing_row is not None:
+                    if (
+                        existing_row["kind"] == "open"
+                        and existing_row["parent_id"] == args.round
+                        and existing_row["workflow"] == "orchestrate"
+                        and json.loads(existing_row["payload"]) == payload
+                    ):
+                        return {
+                            "enabled": True,
+                            "action": "duplicate_handover_noop",
+                            "delivery_id": existing_row["unit_id"],
+                            "unit_id": existing_row["unit_id"],
+                            "round_id": args.round,
+                            "purpose": purpose,
+                            "profile_present": bool(profile.get("present")),
+                            "wrote": False,
+                        }
+                    raise WevalError(f"conflicting duplicate operation key: {args.key}")
+            unit_id = "u_" + uuid.uuid4().hex[:16]
+            row, created = insert_event(
+                con,
+                unit_id=unit_id,
+                parent_id=args.round,
+                workflow="orchestrate",
+                kind="open",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=args.key or "handover:" + uuid.uuid4().hex,
+                payload=payload,
+            )
+            return {
+                "enabled": True,
+                "action": "registered",
+                "delivery_id": row["unit_id"],
+                "unit_id": row["unit_id"],
+                "round_id": args.round,
+                "purpose": purpose,
+                "role": args.role,
+                "model": args.model,
+                "channel": args.channel,
+                "profile_present": bool(profile.get("present")),
+                "wrote": created,
+            }
+    finally:
+        con.close()
+
+
+def cmd_orchestrate_receive(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.delivery)
+            if unit is None:
+                raise WevalError(f"delivery not found: {args.delivery}")
+            if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
+                raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
+            if unit["status"] in ("closed", "abandoned"):
+                raise WevalError(f"delivery already disposed: {args.delivery}")
+            receipt, receipt_error = load_receipt_file(args.receipt)
+            mode = str(receipt.get("mode", "")) if isinstance(receipt, dict) else ""
+            file_path = Path(args.file).expanduser() if args.file else None
+            file_exists = bool(file_path and file_path.is_file())
+            checks = checks_from_receipt(receipt)
+            if checks is None and file_exists:
+                checks = check_reply_against_profile(file_path, unit.get("profile_snapshot"))
+            arrival = args.arrival or ("paste" if receipt is not None else ("owner_file" if args.file else "none"))
+            acquisition = args.acquisition
+            if acquisition is None:
+                if receipt is not None:
+                    if mode == "profile" or mode == "refinement-diff-applied":
+                        acquisition = "acquired"
+                    elif mode.startswith("capture-only"):
+                        acquisition = "capture_only"
+                    else:
+                        acquisition = "unknown"
+                elif file_exists:
+                    acquisition = "acquired"
+                else:
+                    acquisition = "unknown"
+            contract = args.contract
+            if contract is None:
+                if checks is not None:
+                    contract = contract_from_checks(checks)
+                else:
+                    contract = "unknown"
+            recovery = args.recovery
+            if recovery is None:
+                if "marker-restored" in mode:
+                    recovery = "marker_restore"
+                elif mode.startswith("capture-only"):
+                    recovery = "unknown"
+                elif contract == "satisfied":
+                    recovery = "none"
+                else:
+                    recovery = "unknown"
+            authority = args.authority or "accepted"
+            arrival_at = None
+            extracted_at = None
+            if isinstance(receipt, dict):
+                arrival_at = (
+                    receipt.get("message_time")
+                    or receipt.get("original_capture_message_time")
+                    or receipt.get("refinement_message_time")
+                )
+                extracted_at = receipt.get("extracted_at")
+            digest = receipt.get("sha256") if isinstance(receipt, dict) else None
+            observation = {
+                "arrival": arrival,
+                "acquisition": acquisition,
+                "contract": contract,
+                "recovery": recovery,
+                "authority": authority,
+                "contract_checks": checks,
+                "receipt_mode": mode or None,
+                "receipt_schema": receipt.get("schema") if isinstance(receipt, dict) else None,
+                "receipt_error": receipt_error,
+                "receipt_present": receipt is not None,
+                "file_present": file_exists,
+                "arrival_at": arrival_at,
+                "extracted_at": extracted_at,
+                "source_digest": digest[:12] if isinstance(digest, str) else None,
+                "cause": args.cause or "",
+            }
+            op_key = args.key or (
+                "receive:" + args.delivery + ":" + hashlib.sha256(canonical(observation).encode("utf-8")).hexdigest()[:16]
+            )
+            row, created = insert_event(
+                con,
+                unit_id=args.delivery,
+                parent_id=unit["parent_id"],
+                workflow="orchestrate",
+                kind="receive",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=op_key,
+                payload=observation,
+            )
+            observations = delivery_observations(con, args.delivery)
+            return {
+                "enabled": True,
+                "action": "received" if created else "duplicate_receive_noop",
+                "delivery_id": args.delivery,
+                "round_id": unit["parent_id"],
+                "observation": observation,
+                "observations_count": len(observations),
+                "delivery_outcome_so_far": derive_delivery_outcome(observations),
+                "wrote": created,
+            }
+    finally:
+        con.close()
+
+
+def cmd_orchestrate_dispose(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.delivery)
+            if unit is None:
+                raise WevalError(f"delivery not found: {args.delivery}")
+            if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
+                raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
+            observations = delivery_observations(con, args.delivery)
+            outcome = derive_delivery_outcome(observations, withdrawn=args.withdrawn)
+            contribution = args.disposition in ("used_as_is", "used_with_changes", "part_used")
+            facts = {"delivery_outcome": outcome, "disposition": args.disposition, "contribution": contribution, "withdrawn": bool(args.withdrawn)}
+            extra_facts = parse_facts(getattr(args, "facts", None))
+            if extra_facts:
+                facts.update(extra_facts)
+            key = args.key or f"dispose:{args.delivery}"
+            if unit["status"] in ("closed", "abandoned"):
+                res = close_unit(
+                    con,
+                    args.delivery,
+                    args,
+                    outcome_override=outcome,
+                    facts_override=facts,
+                    effort_override=make_effort_unavailable("round-level effort only"),
+                    key_override=key,
+                )
+                return {
+                    "enabled": True,
+                    "action": res["action"],
+                    "delivery_id": args.delivery,
+                    "round_id": unit["parent_id"],
+                    "acquisition_outcome": outcome,
+                    "receipt": res["receipt"],
+                }
+            res = close_unit(
+                con,
+                args.delivery,
+                args,
+                outcome_override=outcome,
+                facts_override=facts,
+                effort_override=make_effort_unavailable("round-level effort only"),
+                key_override=key,
+                receipt_extra={
+                    "acquisition_outcome": outcome,
+                    "disposition": args.disposition,
+                    "contribution": contribution,
+                    "observations": observations,
+                    "usable": outcome in ("clean", "recovered"),
+                },
+            )
+            return {
+                "enabled": True,
+                "action": res["action"],
+                "delivery_id": args.delivery,
+                "round_id": unit["parent_id"],
+                "acquisition_outcome": outcome,
+                "receipt": res["receipt"],
+            }
+    finally:
+        con.close()
+
+
+def cmd_orchestrate_suspend(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.round)
+            if unit is None:
+                raise WevalError(f"round not found: {args.round}")
+            if unit["workflow"] != "orchestrate" or unit["kind"] != "round":
+                raise WevalError(f"unit is not an orchestrate round: {args.round}")
+            if unit["status"] in ("closed", "abandoned"):
+                raise WevalError(f"round is closed: {args.round}")
+            if unit["status"] == "suspended":
+                return {
+                    "enabled": True,
+                    "action": "duplicate_suspend_noop",
+                    "round_id": args.round,
+                    "unit_id": args.round,
+                    "status": "suspended",
+                    "slice_captured": False,
+                }
+            open_anchor = latest_invocation_anchor(con, args.round, args.session)
+            close_anchor = find_self_anchor(args.session, "weval orchestrate suspend", args)
+            effort, fact = slice_effort(args.round, args.session, open_anchor, close_anchor, args)
+            if fact:
+                insert_execution_fact(con, fact, observed_at)
+            insert_event(
+                con,
+                unit_id=args.round,
+                parent_id=None,
+                workflow="orchestrate",
+                kind="suspend",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=args.key or "suspend:" + uuid.uuid4().hex,
+                payload={"reason": args.reason or "", "session_id": args.session, "slice_captured": bool(fact)},
+            )
+            return {
+                "enabled": True,
+                "action": "suspended",
+                "round_id": args.round,
+                "unit_id": args.round,
+                "status": "suspended",
+                "slice_captured": bool(fact),
+                "effort": effort,
+            }
+    finally:
+        con.close()
+
+
+def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    facts = parse_facts(args.facts) or {}
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.round)
+            if unit is None:
+                raise WevalError(f"round not found: {args.round}")
+            if unit["workflow"] != "orchestrate" or unit["kind"] != "round":
+                raise WevalError(f"unit is not an orchestrate round: {args.round}")
+            gate_result = args.gate_result
+            if gate_result is None:
+                gate_result = "not_applicable" if unit.get("gates") == "none" else "unknown"
+            key = args.key or f"close:{args.round}"
+            if unit["status"] in ("closed", "abandoned"):
+                dup_facts = dict(facts)
+                dup_facts.setdefault("gate_result", gate_result)
+                res = close_unit(
+                    con,
+                    args.round,
+                    args,
+                    outcome_override=args.outcome,
+                    facts_override=dup_facts,
+                    effort_override=make_effort_unavailable("duplicate close"),
+                    key_override=key,
+                )
+                return {
+                    "enabled": True,
+                    "action": res["action"],
+                    "round_id": args.round,
+                    "unit_id": args.round,
+                    "receipt": res["receipt"],
+                }
+            open_anchor = latest_invocation_anchor(con, args.round, args.session)
+            close_anchor = find_self_anchor(args.session, "weval orchestrate close", args)
+            effort, fact = slice_effort(args.round, args.session, open_anchor, close_anchor, args)
+            aggregate = aggregate_effort(con, args.round, current_fact=fact)
+            measures = orchestrate_measures(children_of(con, args.round))
+            contributing = measures.get("contributing_deliveries", 0)
+            if contributing > 0 and aggregate.get("coverage") != "unavailable":
+                measures["business_tools_per_contributing_delivery"] = round(aggregate["business_tools"] / contributing, 2)
+                measures["agent_active_s_per_contributing_delivery"] = round(aggregate["agent_active_s"] / contributing, 2)
+            else:
+                measures["business_tools_per_contributing_delivery"] = None
+                measures["agent_active_s_per_contributing_delivery"] = None
+            facts["gate_result"] = gate_result
+            res = close_unit(
+                con,
+                args.round,
+                args,
+                outcome_override=args.outcome,
+                facts_override=facts,
+                effort_override=aggregate,
+                fact_override=fact,
+                key_override=key,
+                receipt_extra={"measures": measures, "gate_result": gate_result},
+            )
+            return {
+                "enabled": True,
+                "action": res["action"],
+                "round_id": args.round,
+                "unit_id": args.round,
+                "gate_result": gate_result,
+                "receipt": res["receipt"],
+            }
+    finally:
+        con.close()
+
+
+def cmd_orchestrate(args: argparse.Namespace) -> dict:
+    handlers = {
+        "open": cmd_orchestrate_open,
+        "handover": cmd_orchestrate_handover,
+        "receive": cmd_orchestrate_receive,
+        "dispose": cmd_orchestrate_dispose,
+        "suspend": cmd_orchestrate_suspend,
+        "close": cmd_orchestrate_close,
+    }
+    return handlers[args.orchestrate_cmd](args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="weval", description="workflow work receipts companion")
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
@@ -1838,6 +2527,66 @@ def build_parser() -> argparse.ArgumentParser:
     hc.add_argument("--key", default=None)
     hc.add_argument("--opencode-db", default=None)
 
+    o = sub.add_parser("orchestrate", help="orchestrate workflow adapter")
+    osub = o.add_subparsers(dest="orchestrate_cmd", required=True)
+
+    oo = osub.add_parser("open", help="open or resume an orchestrate round")
+    oo.add_argument("--session", required=True)
+    oo.add_argument("--kind", default=None, choices=ORCH_KINDS)
+    oo.add_argument("--gates", default=None, choices=ORCH_GATES)
+    oo.add_argument("--locator", default=None)
+    oo.add_argument("--key", default=None)
+    oo.add_argument("--on", action="store_true")
+    oo.add_argument("--off", action="store_true")
+    oo.add_argument("--opencode-db", default=None)
+
+    oh = osub.add_parser("handover", help="register an actual brief hand-over as a delivery")
+    oh.add_argument("--round", required=True)
+    oh.add_argument("--session", required=True)
+    oh.add_argument("--brief", required=True)
+    oh.add_argument("--role", default=None)
+    oh.add_argument("--model", default=None)
+    oh.add_argument("--purpose", default=None)
+    oh.add_argument("--channel", default="paste")
+    oh.add_argument("--key", default=None)
+
+    orc = osub.add_parser("receive", help="import an arrival/receipt/file observation for a delivery")
+    orc.add_argument("--delivery", required=True)
+    orc.add_argument("--session", required=True)
+    orc.add_argument("--file", default=None)
+    orc.add_argument("--receipt", default=None)
+    orc.add_argument("--arrival", default=None, choices=ARRIVALS)
+    orc.add_argument("--acquisition", default=None, choices=ACQUISITIONS)
+    orc.add_argument("--contract", default=None, choices=CONTRACTS)
+    orc.add_argument("--recovery", default=None, choices=RECOVERIES)
+    orc.add_argument("--authority", default=None, choices=AUTHORITIES)
+    orc.add_argument("--cause", default=None)
+    orc.add_argument("--key", default=None)
+
+    od = osub.add_parser("dispose", help="record the integration disposition and close the delivery")
+    od.add_argument("--delivery", required=True)
+    od.add_argument("--session", required=True)
+    od.add_argument("--disposition", required=True, choices=DISPOSITIONS)
+    od.add_argument("--withdrawn", action="store_true")
+    od.add_argument("--facts", default=None)
+    od.add_argument("--key", default=None)
+
+    osus = osub.add_parser("suspend", help="capture this invocation's slice and suspend a round")
+    osus.add_argument("--round", required=True)
+    osus.add_argument("--session", required=True)
+    osus.add_argument("--reason", default=None)
+    osus.add_argument("--key", default=None)
+    osus.add_argument("--opencode-db", default=None)
+
+    oc = osub.add_parser("close", help="close an orchestrate round and return measures and receipt")
+    oc.add_argument("--round", required=True)
+    oc.add_argument("--session", required=True)
+    oc.add_argument("--outcome", required=True, choices=ORCH_OUTCOMES)
+    oc.add_argument("--gate-result", default=None, choices=GATE_RESULTS)
+    oc.add_argument("--facts", default=None)
+    oc.add_argument("--key", default=None)
+    oc.add_argument("--opencode-db", default=None)
+
     return p
 
 
@@ -1856,6 +2605,7 @@ HANDLERS = {
     "history": cmd_history,
     "open-items": cmd_open_items,
     "hunting": cmd_hunting,
+    "orchestrate": cmd_orchestrate,
 }
 
 
@@ -1903,11 +2653,42 @@ def render_hunting(result: dict, args: argparse.Namespace) -> str:
     return json.dumps(result, indent=2, sort_keys=True)
 
 
+def render_orchestrate(result: dict, args: argparse.Namespace) -> str:
+    cmd = getattr(args, "orchestrate_cmd", None)
+    if cmd == "open":
+        if not result.get("enabled"):
+            return f"disabled ({result.get('reason')}) — no measurement written"
+        if result.get("action") == "opened":
+            return f"orchestrate round {result['round_id']} opened (kind={result.get('purpose')}, gates={result.get('gates')}, reason={result.get('reason')})"
+        return f"orchestrate round {result['round_id']} {result.get('action')} (reason={result.get('reason')})"
+    if cmd == "handover":
+        return f"orchestrate delivery {result['delivery_id']} registered under {result['round_id']} (purpose={result.get('purpose')}, profile={'present' if result.get('profile_present') else 'missing'})"
+    if cmd == "receive":
+        o = result["observation"]
+        return f"orchestrate delivery {result['delivery_id']}: {result.get('action')} · arrival={o['arrival']} · acquisition={o['acquisition']} · contract={o['contract']} · recovery={o['recovery']} · authority={o['authority']} · so_far={result.get('delivery_outcome_so_far')}"
+    if cmd == "dispose":
+        r = result["receipt"]
+        return f"orchestrate delivery {result['delivery_id']}: {result.get('acquisition_outcome')} · disposition={r.get('disposition')} · observations={len(r.get('observations', []))}"
+    if cmd == "suspend":
+        return f"orchestrate round {result['round_id']}: suspended · {short_effort(result.get('effort'))}"
+    if cmd == "close":
+        r = result["receipt"]
+        m = r.get("measures", {})
+        return (
+            f"orchestrate round {r['unit_id']}: {r['status']} · outcome={r['outcome']} · gates={r.get('gate_result')} · "
+            f"{m.get('usable', 0)}/{m.get('handed_over', 0)} usable ({m.get('clean', 0)} clean, {m.get('recovered', 0)} recovered) · "
+            f"contributing={m.get('contributing_deliveries', 0)} · {short_effort(r.get('effort'))}"
+        )
+    return json.dumps(result, indent=2, sort_keys=True)
+
+
 def render_human(command: str, result: dict, args: argparse.Namespace | None = None) -> str:
     if command in ("enable", "disable"):
         return f"{result['workflow']}: default {'enabled' if result['enabled'] else 'disabled'} ({result['config']}); {result.get('note','')}"
     if command == "hunting":
         return render_hunting(result, args)
+    if command == "orchestrate":
+        return render_orchestrate(result, args)
     if command == "status":
         lines = [
             f"config: {result['config']}",

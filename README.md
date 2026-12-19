@@ -56,6 +56,10 @@ When `hunting` evals are enabled (`weval enable hunting`), the skill calls the t
 
 `hunting` receipts include the outcome partition (`selection`, `execution`, `confirmation_basis`, `record`, `sync`), confirmed vs assertion-only sends, record linkage, sync failures, unresolved cycles, measured direct effort and coverage. Delayed invitation/cohort projections are not in this slice.
 
+## Orchestrate adapter
+
+When `orchestrate` evals are enabled (`weval enable orchestrate`), the skill calls `weval orchestrate open|handover|receive|dispose|suspend|close` at its existing boundaries. The boundary contract lives in `docs/adapters/orchestrate.md`; the skill now only carries conditional boundary obligations and a pointer to that sheet. Hand-over registrations snapshot the brief profile at release; receive imports normal paste, saved-file, capture-only, repaired and refinement observations from existing reply/receipt artifacts (read-only, no re-acquisition, no content stored); dispose records the integration disposition and derives `clean|recovered|partial|lost|unresolved|withdrawn`; round close returns the outcome partition, dispositions, contributing deliveries, gate state and whole-round effort ratios. Handoff suspends the old session slice and resumes the same round by locator. Workflow tools (`check.py`, `extract-reply.py`, `bytecheck.py`) are unchanged.
+
 ## Tests
 
 ```sh
@@ -63,4 +67,4 @@ cd ~/Documents/workflow-evals
 python3 -m unittest discover -s tests -v
 ```
 
-Includes task-1 opencode seam tests, foundation lifecycle/idempotency/continuation/corrupt-store tests, and the hunting adapter slice tests (outcomes, REC verification, timed continuation, read-only execution capture). Python standard library only (3.9+), SQLite.
+Includes task-1 opencode seam tests, foundation lifecycle/idempotency/continuation/corrupt-store tests, and the hunting and orchestrate adapter slice tests (outcomes, profile/receipt validation, saved-file/capture/repaired/refinement cases, timed continuation/handoff, read-only execution capture). Python standard library only (3.9+), SQLite.
