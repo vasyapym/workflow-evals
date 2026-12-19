@@ -1,0 +1,60 @@
+# workflow-evals
+
+Local companion `weval` for measuring real work in the `orchestrate` and `hunting` workflows. Foundation only: generic durable loop, receipts and history; the skill instructions and workflow-specific adapters are added in later tasks.
+
+## Install / enable
+
+```sh
+mkdir -p ~/.local/bin
+ln -sfn ~/Documents/workflow-evals/weval ~/.local/bin/weval
+weval --help
+```
+
+- Default config: `~/.config/workflow-evals/config.toml` (`WEVAL_CONFIG` overrides its path).
+- Private store: `~/.local/share/workflow-evals/evals.db` (`WEVAL_DATA_DIR` overrides the directory; a `data_dir` key in the config can also set it).
+- Absent config/install means **off**. Defaults are per workflow: `weval enable hunting`, `weval disable hunting`, likewise `orchestrate`. `weval status` prints defaults and live continuations.
+- Activation order for an invocation: explicit `--off` → explicit `--on` → live enabled continuation matching the locator → workflow default → off. `disable` changes the default for future work but an already-live enabled continuation remains discoverable by its locator until stopped/closed. `--off` on a new unit writes nothing.
+- When off, measurement commands perform no store/config writes, no history scans, no prompts and no workflow-side effects.
+
+## What is stored, and where
+
+Only the private data directory outside both workflow repositories and this tree:
+
+- `events` — append-only logical journal (unit IDs, workflow/kind, timestamps, source, operation keys, lifecycle payloads, facts and close receipts). `bindings` indexes opaque locator hashes to live units for continuation. `execution_facts` keeps derived opencode effort summaries for captured slices. No letters, message text, tool inputs/outputs, reasoning, URLs or personal content are stored.
+- Raw locator strings are hashed before storage; receipts use opaque unit IDs. Config and store use private directory/file permissions (`0700`/`0600` where supported).
+- `workflow` default-off state, `enable`/`disable` config writes and corruption errors are explicit; a corrupt/unreadable store fails cleanly with no partial writes.
+
+## Observed vs derived vs unknown
+
+- **Workflow verdicts** (outcomes, compact `--facts` JSON) are observations/judgments supplied at natural boundaries; they are not re-judged by a model.
+- **Execution facts** (business tools, measurement calls, elapsed, agent-active span, coverage) are derived read-only from opencode's SQLite DB via the task-1 seam when boundary markers are supplied. Boundaries use literal unique markers in the shell commands; no command body is persisted. The enclosing assistant message is still streaming at close, so the first close is explicitly provisional/clipped; a later re-read can reconcile late completions.
+- **Unknown is not zero/false**: missing evidence is `{"coverage":"unavailable","reason":...}`. A failed/missing source DB does not block closing the business unit; effort is marked unavailable. Counts and rates are not invented.
+- The receipt reports `business_tools` separately from `measurement_calls`; active span unions clipped assistant/tool intervals (never sums durations). No token/model analysis or cost claims (observed cost field is zero); no LLM judge, golden set or separate eval session.
+
+## Core commands
+
+All mutating commands accept `--key` (reuse a key for a retry; identical duplicate = no-op, conflicting duplicate = error). Use global `--json`: `weval --json <command> ...`.
+
+```sh
+weval open --workflow hunting --kind run --locator <stable-locator> --session <opencode-session> [--purpose ...] [--marker <open-marker>] [--on|--off]
+weval start --parent <unit> --kind target_cycle --session <sid> [--purpose ...] [--marker <open-marker>] [--key ...]
+weval finish --unit <child> --outcome <outcome> [--facts '<json>'] [--close-marker <m>] [--opencode-db <path>] [--key ...]
+weval close --unit <root> --outcome <outcome> [--facts '<json>'] [--close-marker <m>] [--opencode-db <path>] [--key ...]
+weval suspend --unit <id> [--reason ...]
+weval resume --unit <id> --session <sid>
+weval stop --unit <id>                      # close as abandoned; marks partial observation
+weval report <unit>                         # stored close snapshot or live state
+weval history [--workflow <name>] [--limit N]
+weval open-items
+```
+
+`open` with an existing live locator resumes/attaches the same unit (timed-batch continuation), including when the workflow default is off but the continuation was enabled. Closing a parent flags any unresolved children instead of silently converting them. Reusing a locator after a close starts a new generation.
+
+## Tests
+
+```sh
+cd ~/Documents/workflow-evals
+python3 -m unittest discover -s tests -v
+```
+
+Includes the task-1 opencode seam tests plus foundation lifecycle, idempotency, continuation, corrupt-store and execution-capture tests. Python standard library only (3.9+), SQLite.

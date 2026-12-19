@@ -1,0 +1,1187 @@
+#!/usr/bin/env python3
+"""weval — minimal durable loop for workflow work receipts."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import uuid
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+DEFAULT_CONFIG_REL = Path(".config/workflow-evals/config.toml")
+DEFAULT_DATA_REL = Path(".local/share/workflow-evals")
+DEFAULT_OPENCODE_DB = "~/.local/share/opencode/opencode.db"
+VALID_WORKFLOW_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789_-")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe  # noqa: E402
+
+
+class WevalError(Exception):
+    pass
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def iso_to_ms(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        return int(dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def canonical(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def validate_workflow(name: str) -> str:
+    if not name or any(c not in VALID_WORKFLOW_CHARS for c in name):
+        raise WevalError("workflow name must use lowercase letters, digits, '-' or '_'")
+    return name
+
+
+# ---------- config ----------
+
+def config_path() -> Path:
+    override = os.environ.get("WEVAL_CONFIG")
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path.home() / DEFAULT_CONFIG_REL
+
+
+def parse_config(text: str) -> dict:
+    cfg: dict = {"workflows": {}, "data_dir": None}
+    section = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            raise WevalError(f"invalid config line: {line!r}")
+        key, val = (part.strip() for part in line.split("=", 1))
+        key = key.strip('"').strip("'")
+        if val.lower() in ("true", "false"):
+            parsed: object = val.lower() == "true"
+        elif (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            parsed = val[1:-1]
+        else:
+            raise WevalError(f"unsupported config value for {key}: {val!r}")
+        if section is None and key == "data_dir":
+            cfg["data_dir"] = parsed
+        elif section == "workflows":
+            cfg["workflows"][key] = bool(parsed)
+    return cfg
+
+
+def load_config() -> dict:
+    path = config_path()
+    if not path.exists():
+        return {"workflows": {}, "data_dir": None}
+    try:
+        return parse_config(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise WevalError(f"cannot read config {path}: {exc}")
+
+
+def save_config(cfg: dict) -> Path:
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(path.parent, 0o700)
+    lines = []
+    if cfg.get("data_dir"):
+        lines.append(f'data_dir = "{cfg["data_dir"]}"')
+        lines.append("")
+    lines.append("[workflows]")
+    for name in sorted(cfg["workflows"]):
+        lines.append(f"{name} = {'true' if cfg['workflows'][name] else 'false'}")
+    lines.append("")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return path
+
+
+def data_dir() -> Path:
+    override = os.environ.get("WEVAL_DATA_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    cfg = load_config()
+    if cfg.get("data_dir"):
+        return Path(cfg["data_dir"]).expanduser().resolve()
+    return Path.home() / DEFAULT_DATA_REL
+
+
+def store_path() -> Path:
+    return data_dir() / "evals.db"
+
+
+def store_exists() -> bool:
+    return store_path().is_file()
+
+
+# ---------- store ----------
+
+def open_store(create: bool = True) -> sqlite3.Connection:
+    path = store_path()
+    if not create and not path.is_file():
+        raise FileNotFoundError(path)
+    if create:
+        d = path.parent
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with contextlib.suppress(OSError):
+            os.chmod(d, 0o700)
+    try:
+        con = sqlite3.connect(str(path), timeout=5.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout = 5000")
+        if create:
+            con.execute("PRAGMA journal_mode = WAL")
+            con.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    unit_id TEXT NOT NULL,
+                    parent_id TEXT,
+                    workflow TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    occurred_at TEXT,
+                    observed_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    operation_key TEXT NOT NULL UNIQUE,
+                    payload TEXT NOT NULL,
+                    supersedes TEXT
+                );
+                CREATE INDEX IF NOT EXISTS events_unit_idx ON events(unit_id, seq);
+                CREATE INDEX IF NOT EXISTS events_parent_idx ON events(parent_id, seq);
+                CREATE TABLE IF NOT EXISTS bindings (
+                    workflow TEXT NOT NULL,
+                    locator_key TEXT NOT NULL,
+                    unit_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    released_at TEXT,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (workflow, locator_key)
+                );
+                CREATE TABLE IF NOT EXISTS execution_facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    unit_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    left_ms INTEGER NOT NULL,
+                    right_ms INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    observed_at TEXT NOT NULL
+                );
+                """
+            )
+            con.commit()
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o600)
+        return con
+    except sqlite3.Error as exc:
+        raise WevalError(f"store unavailable: {exc}")
+
+
+def open_store_ro_if_exists() -> sqlite3.Connection | None:
+    path = store_path()
+    if not path.is_file():
+        return None
+    try:
+        from urllib.parse import quote
+
+        con = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=5.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only = ON")
+        con.execute("PRAGMA busy_timeout = 5000")
+        return con
+    except sqlite3.Error as exc:
+        raise WevalError(f"store unavailable: {exc}")
+
+
+@contextlib.contextmanager
+def transaction(con: sqlite3.Connection):
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        con.rollback()
+        raise
+    else:
+        con.commit()
+
+
+def locator_key(value: str) -> str:
+    if not value:
+        raise WevalError("locator must not be empty")
+    return "loc_" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+
+
+def find_live_binding(con: sqlite3.Connection, workflow: str, loc: str) -> dict | None:
+    row = con.execute(
+        "SELECT * FROM bindings WHERE workflow = ? AND locator_key = ? AND active = 1",
+        (workflow, loc),
+    ).fetchone()
+    if not row:
+        return None
+    unit = project_unit(con, row["unit_id"])
+    if unit and unit["status"] in ("open", "suspended"):
+        return dict(row)
+    return None
+
+
+def resolve_activation(workflow: str, on: bool, off: bool, loc: str | None) -> tuple[bool, str]:
+    if on and off:
+        raise WevalError("--on and --off are mutually exclusive")
+    if off:
+        return False, "explicit_off"
+    if on:
+        return True, "explicit_on"
+    if loc:
+        con = open_store_ro_if_exists()
+        if con is not None:
+            try:
+                try:
+                    if find_live_binding(con, workflow, loc):
+                        return True, "live_continuation"
+                except sqlite3.Error as exc:
+                    raise WevalError(f"store unavailable: {exc}")
+            finally:
+                con.close()
+    cfg = load_config()
+    if cfg["workflows"].get(workflow, False):
+        return True, "workflow_default"
+    return False, "default_off"
+
+
+def event_by_key(con: sqlite3.Connection, key: str) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM events WHERE operation_key = ?", (key,)).fetchone()
+
+
+def insert_event(
+    con: sqlite3.Connection,
+    *,
+    unit_id: str,
+    parent_id: str | None,
+    workflow: str,
+    kind: str,
+    occurred_at: str | None,
+    observed_at: str,
+    source: str,
+    operation_key: str,
+    payload: dict,
+    supersedes: str | None = None,
+) -> tuple[sqlite3.Row, bool]:
+    payload_json = canonical(payload)
+    existing = event_by_key(con, operation_key)
+    if existing is not None:
+        same = (
+            existing["unit_id"] == unit_id
+            and existing["parent_id"] == parent_id
+            and existing["workflow"] == workflow
+            and existing["kind"] == kind
+            and existing["occurred_at"] == occurred_at
+            and existing["source"] == source
+            and existing["payload"] == payload_json
+            and existing["supersedes"] == supersedes
+        )
+        if not same:
+            raise WevalError(f"conflicting duplicate operation key: {operation_key}")
+        return existing, False
+    event_id = "ev_" + uuid.uuid4().hex
+    cur = con.execute(
+        """INSERT INTO events
+           (event_id, unit_id, parent_id, workflow, kind, occurred_at, observed_at,
+            source, operation_key, payload, supersedes)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            event_id,
+            unit_id,
+            parent_id,
+            workflow,
+            kind,
+            occurred_at,
+            observed_at,
+            source,
+            operation_key,
+            payload_json,
+            supersedes,
+        ),
+    )
+    row = con.execute("SELECT * FROM events WHERE seq = ?", (cur.lastrowid,)).fetchone()
+    return row, True
+
+
+def project_unit(con: sqlite3.Connection, unit_id: str) -> dict | None:
+    rows = con.execute(
+        "SELECT seq, event_id, unit_id, parent_id, workflow, kind, observed_at, source, payload "
+        "FROM events WHERE unit_id = ? ORDER BY seq",
+        (unit_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    open_row = next((r for r in rows if r["kind"] == "open"), None)
+    if open_row is None:
+        raise WevalError(f"unit {unit_id} has no open event")
+    op = json.loads(open_row["payload"])
+    status = "open"
+    outcome = None
+    receipt = None
+    closed_at = None
+    close_event_id = None
+    last_activity = open_row["observed_at"]
+    for r in rows:
+        last_activity = max(last_activity, r["observed_at"])
+        payload = json.loads(r["payload"])
+        if r["kind"] == "suspend":
+            status = "suspended"
+        elif r["kind"] in ("resume", "attach"):
+            if status == "suspended":
+                status = "open"
+        elif r["kind"] == "resolve":
+            outcome = payload.get("outcome")
+        elif r["kind"] == "close":
+            status = payload.get("status", "closed")
+            outcome = payload.get("outcome")
+            receipt = payload.get("receipt")
+            closed_at = r["observed_at"]
+            close_event_id = r["event_id"]
+    return {
+        "unit_id": unit_id,
+        "workflow": open_row["workflow"],
+        "kind": op.get("unit_kind"),
+        "purpose": op.get("purpose"),
+        "parent_id": open_row["parent_id"],
+        "session_id": op.get("session_id"),
+        "open_marker": op.get("open_marker"),
+        "locator_key": op.get("locator_key"),
+        "opened_at": open_row["observed_at"],
+        "status": status,
+        "outcome": outcome,
+        "receipt": receipt,
+        "closed_at": closed_at,
+        "close_event_id": close_event_id,
+        "last_activity": last_activity,
+        "event_count": len(rows),
+    }
+
+
+def children_of(con: sqlite3.Connection, unit_id: str) -> list[dict]:
+    ids = []
+    for r in con.execute(
+        "SELECT unit_id FROM events WHERE parent_id = ? AND kind = 'open' ORDER BY seq", (unit_id,)
+    ).fetchall():
+        if r["unit_id"] not in ids:
+            ids.append(r["unit_id"])
+    out = []
+    for child_id in ids:
+        unit = project_unit(con, child_id)
+        if unit:
+            out.append(unit)
+    return out
+
+
+# ---------- execution capture ----------
+
+def capture_execution(unit: dict, close_marker: str | None, opencode_db: str | None) -> tuple[dict | None, dict | None]:
+    """Return (receipt_effort, fact_row) for an enabled unit, or unavailable effort."""
+    open_marker = unit.get("open_marker")
+    session_id = unit.get("session_id")
+    if not (open_marker and close_marker and session_id):
+        return {"coverage": "unavailable", "reason": "no boundary markers"}, None
+    db = probe.db_path(opencode_db or DEFAULT_OPENCODE_DB)
+    try:
+        con = probe.connect_ro(db)
+        try:
+            probe.require_schema(con)
+            open_anchor = probe.find_anchor(con, session_id, open_marker)
+            close_anchor = probe.find_anchor(con, session_id, close_marker)
+            state = {
+                "session_id": session_id,
+                "left_ms": open_anchor["ran_ms"],
+                "open_anchor": open_anchor,
+            }
+            report = probe.compute_slice(con, state, close_anchor)
+        finally:
+            con.close()
+    except (SystemExit, OSError, sqlite3.Error):
+        return {"coverage": "unavailable", "reason": "execution capture failed"}, None
+
+    effort = {
+        "coverage": report["coverage"]["intervals"],
+        "anchors": report["coverage"]["anchors"],
+        "provisional": report["coverage"]["provisional"],
+        "elapsed_ms": report["elapsed_ms"],
+        "elapsed_s": report["elapsed_s"],
+        "agent_active_ms": report["agent_active_ms"],
+        "agent_active_s": report["agent_active_s"],
+        "business_tools": report["business_tools"],
+        "business_tool_statuses": report["business_tool_statuses"],
+        "measurement_calls": report["measurement_calls_in_slice"],
+        "attempted_error_no_run": report["attempted_error_no_run"],
+        "streaming_unstarted": report["streaming_unstarted"],
+        "assistant_intervals": report["assistant_intervals"],
+        "tool_intervals": report["tool_intervals"],
+    }
+    fact_row = {
+        "unit_id": unit["unit_id"],
+        "session_id": session_id,
+        "left_ms": report["left_ms"],
+        "right_ms": report["right_ms"],
+        "summary": report,
+    }
+    return effort, fact_row
+
+
+def make_effort_unavailable(reason: str) -> dict:
+    return {"coverage": "unavailable", "reason": reason}
+
+
+def build_receipt(
+    unit: dict,
+    outcome: str,
+    facts: dict | None,
+    children: list[dict],
+    closed_at: str,
+    closed_status: str,
+    effort: dict,
+    stopped: bool = False,
+) -> dict:
+    outcomes: dict[str, int] = {}
+    statuses: dict[str, int] = {}
+    unresolved: list[str] = []
+    for child in children:
+        statuses[child["status"]] = statuses.get(child["status"], 0) + 1
+        if child.get("outcome"):
+            outcomes[child["outcome"]] = outcomes.get(child["outcome"], 0) + 1
+        if child["status"] in ("open", "suspended"):
+            unresolved.append(child["unit_id"])
+    opened_ms = iso_to_ms(unit["opened_at"])
+    closed_ms = iso_to_ms(closed_at)
+    duration_ms = (closed_ms - opened_ms) if (opened_ms is not None and closed_ms is not None) else None
+    return {
+        "schema": SCHEMA_VERSION,
+        "unit_id": unit["unit_id"],
+        "workflow": unit["workflow"],
+        "kind": unit["kind"],
+        "purpose": unit["purpose"],
+        "parent_id": unit["parent_id"],
+        "status": closed_status,
+        "outcome": outcome,
+        "opened_at": unit["opened_at"],
+        "closed_at": closed_at,
+        "duration_ms": duration_ms,
+        "facts": facts or {},
+        "children": {
+            "total": len(children),
+            "statuses": statuses,
+            "outcomes": outcomes,
+            "unresolved": unresolved,
+        },
+        "effort": effort,
+        "partial_observation": bool(stopped),
+    }
+
+
+def insert_execution_fact(con: sqlite3.Connection, fact: dict, observed_at: str) -> None:
+    con.execute(
+        "INSERT INTO execution_facts (unit_id, session_id, left_ms, right_ms, summary, observed_at) "
+        "VALUES (?,?,?,?,?,?)",
+        (
+            fact["unit_id"],
+            fact["session_id"],
+            fact["left_ms"],
+            fact["right_ms"],
+            canonical(fact["summary"]),
+            observed_at,
+        ),
+    )
+
+
+# ---------- rendering ----------
+
+def short_receipt_line(receipt: dict) -> str:
+    effort = receipt.get("effort", {})
+    if effort.get("coverage") == "unavailable":
+        effort_txt = "effort unavailable (" + str(effort.get("reason")) + ")"
+    else:
+        effort_txt = (
+            f"{effort.get('business_tools')} business tools, {effort.get('measurement_calls')} measurement calls, "
+            f"{effort.get('elapsed_s')}s elapsed, {effort.get('agent_active_s')}s active, coverage {effort.get('coverage')}"
+        )
+    return (
+        f"{receipt['workflow']} {receipt['kind']} {receipt['unit_id']}: "
+        f"{receipt['status']} · outcome={receipt['outcome']} · {effort_txt}"
+    )
+
+
+def render_unit(unit: dict) -> str:
+    if unit.get("receipt"):
+        return short_receipt_line(unit["receipt"])
+    return (
+        f"{unit['workflow']} {unit['kind']} {unit['unit_id']}: {unit['status']} · "
+        f"outcome={unit.get('outcome')} · last_activity={unit['last_activity']}"
+    )
+
+
+# ---------- commands ----------
+
+def cmd_enable(args: argparse.Namespace) -> dict:
+    workflow = validate_workflow(args.workflow)
+    cfg = load_config()
+    cfg["workflows"][workflow] = args.command == "enable"
+    path = save_config(cfg)
+    return {
+        "workflow": workflow,
+        "enabled": cfg["workflows"][workflow],
+        "config": str(path),
+        "note": "controls the default for future work; existing live continuations keep their enabled state"
+        if args.command == "disable"
+        else "enabled by default for future work",
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> dict:
+    cfg = load_config()
+    defaults = {k: bool(v) for k, v in sorted(cfg["workflows"].items())}
+    live = []
+    con = open_store_ro_if_exists()
+    if con is not None:
+        try:
+            rows = con.execute("SELECT workflow, locator_key, unit_id, created_at FROM bindings WHERE active = 1").fetchall()
+            for row in rows:
+                unit = project_unit(con, row["unit_id"])
+                if unit and unit["status"] in ("open", "suspended"):
+                    live.append(
+                        {
+                            "workflow": row["workflow"],
+                            "unit_id": row["unit_id"],
+                            "status": unit["status"],
+                            "created_at": row["created_at"],
+                        }
+                    )
+        except sqlite3.Error as exc:
+            raise WevalError(f"store unavailable: {exc}")
+        finally:
+            con.close()
+    return {
+        "config": str(config_path()),
+        "data_dir": str(data_dir()),
+        "store_exists": store_exists(),
+        "defaults": defaults,
+        "live_continuations": live,
+    }
+
+
+def cmd_open(args: argparse.Namespace) -> dict:
+    workflow = validate_workflow(args.workflow)
+    loc = locator_key(args.locator)
+    enabled, reason = resolve_activation(workflow, args.on, args.off, loc)
+    if not enabled:
+        return {"enabled": False, "workflow": workflow, "action": "disabled", "reason": reason}
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            live = find_live_binding(con, workflow, loc)
+            if live:
+                unit = project_unit(con, live["unit_id"])
+                event_key = args.key or f"resume:{unit['unit_id']}:{args.session}"
+                _, created = insert_event(
+                    con,
+                    unit_id=unit["unit_id"],
+                    parent_id=unit["parent_id"],
+                    workflow=workflow,
+                    kind="resume" if unit["status"] == "suspended" else "attach",
+                    occurred_at=None,
+                    observed_at=observed_at,
+                    source="weval",
+                    operation_key=event_key,
+                    payload={
+                        "session_id": args.session,
+                        "open_marker": args.marker,
+                        "activation_reason": reason,
+                    },
+                )
+                # If the continuation arrives while the unit is suspended and the
+                # resume event was a duplicate no-op, the projection stays intact.
+                attached = project_unit(con, unit["unit_id"])
+                return {
+                    "enabled": True,
+                    "action": "resumed" if unit["status"] == "suspended" else "attached",
+                    "unit_id": unit["unit_id"],
+                    "workflow": workflow,
+                    "kind": attached["kind"],
+                    "status": attached["status"],
+                    "reason": reason,
+                    "wrote": created,
+                    "anchor": {"open_marker": args.marker, "session_id": args.session},
+                }
+            payload = {
+                "unit_kind": args.kind,
+                "purpose": args.purpose,
+                "locator_key": loc,
+                "session_id": args.session,
+                "open_marker": args.marker,
+            }
+            if args.key:
+                existing_row = event_by_key(con, args.key)
+                if existing_row is not None:
+                    existing_payload = json.loads(existing_row["payload"])
+                    if (
+                        existing_row["kind"] == "open"
+                        and existing_row["workflow"] == workflow
+                        and existing_row["parent_id"] is None
+                        and existing_payload == payload
+                    ):
+                        existing = project_unit(con, existing_row["unit_id"])
+                        return {
+                            "enabled": True,
+                            "action": "duplicate_open_noop",
+                            "unit_id": existing_row["unit_id"],
+                            "workflow": workflow,
+                            "kind": existing["kind"],
+                            "status": existing["status"],
+                            "reason": reason,
+                            "wrote": False,
+                        }
+                    raise WevalError(f"conflicting duplicate operation key: {args.key}")
+            unit_id = "u_" + uuid.uuid4().hex[:16]
+            event_key = args.key or "open:" + uuid.uuid4().hex
+            row, created = insert_event(
+                con,
+                unit_id=unit_id,
+                parent_id=None,
+                workflow=workflow,
+                kind="open",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=event_key,
+                payload=payload,
+            )
+            real_unit_id = row["unit_id"]
+            con.execute(
+                "INSERT INTO bindings (workflow, locator_key, unit_id, created_at, active) VALUES (?,?,?,?,1) "
+                "ON CONFLICT(workflow, locator_key) DO UPDATE SET unit_id=excluded.unit_id, created_at=excluded.created_at, released_at=NULL, active=1",
+                (workflow, loc, real_unit_id, observed_at),
+            )
+            return {
+                "enabled": True,
+                "action": "opened",
+                "unit_id": real_unit_id,
+                "workflow": workflow,
+                "kind": args.kind,
+                "status": "open",
+                "reason": reason,
+                "wrote": created,
+                "anchor": {"open_marker": args.marker, "session_id": args.session},
+            }
+    finally:
+        con.close()
+
+
+def cmd_start(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            parent = project_unit(con, args.parent)
+            if parent is None:
+                raise WevalError(f"parent unit not found: {args.parent}")
+            if parent["status"] in ("closed", "abandoned"):
+                raise WevalError(f"parent unit is closed: {args.parent}")
+            payload = {
+                "unit_kind": args.kind,
+                "purpose": args.purpose,
+                "session_id": args.session,
+                "open_marker": args.marker,
+                "parent_kind": parent["kind"],
+            }
+            if args.key:
+                existing_row = event_by_key(con, args.key)
+                if existing_row is not None:
+                    if (
+                        existing_row["kind"] == "open"
+                        and existing_row["parent_id"] == args.parent
+                        and existing_row["workflow"] == parent["workflow"]
+                        and json.loads(existing_row["payload"]) == payload
+                    ):
+                        return {
+                            "enabled": True,
+                            "action": "duplicate_start_noop",
+                            "unit_id": existing_row["unit_id"],
+                            "parent_id": args.parent,
+                            "workflow": parent["workflow"],
+                            "kind": args.kind,
+                            "status": "open",
+                            "wrote": False,
+                        }
+                    raise WevalError(f"conflicting duplicate operation key: {args.key}")
+            unit_id = "u_" + uuid.uuid4().hex[:16]
+            event_key = args.key or "start:" + uuid.uuid4().hex
+            row, created = insert_event(
+                con,
+                unit_id=unit_id,
+                parent_id=args.parent,
+                workflow=parent["workflow"],
+                kind="open",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=event_key,
+                payload=payload,
+            )
+            real_unit_id = row["unit_id"]
+            return {
+                "enabled": True,
+                "action": "started" if created else "duplicate_start_noop",
+                "unit_id": real_unit_id,
+                "parent_id": args.parent,
+                "workflow": parent["workflow"],
+                "kind": args.kind,
+                "status": "open",
+                "wrote": created,
+            }
+    finally:
+        con.close()
+
+
+def attach_execution_on_close(
+    con: sqlite3.Connection,
+    unit: dict,
+    args: argparse.Namespace,
+    observed_at: str,
+) -> dict:
+    close_marker = getattr(args, "close_marker", None)
+    effort, fact = capture_execution(unit, close_marker, getattr(args, "opencode_db", None))
+    if fact:
+        insert_execution_fact(con, fact, observed_at)
+    return effort
+
+
+def close_unit(con: sqlite3.Connection, unit_id: str, args: argparse.Namespace, stopped: bool = False) -> dict:
+    unit = project_unit(con, unit_id)
+    if unit is None:
+        raise WevalError(f"unit not found: {unit_id}")
+    outcome = "abandoned" if stopped else args.outcome
+    if not outcome:
+        raise WevalError("outcome is required")
+    facts = parse_facts(getattr(args, "facts", None))
+    if unit["status"] in ("closed", "abandoned"):
+        existing = unit.get("receipt")
+        if existing and existing.get("outcome") == outcome:
+            if existing.get("facts", {}) == (facts or {}):
+                return {"enabled": True, "action": "duplicate_close_noop", "unit_id": unit_id, "receipt": existing}
+            raise WevalError(f"unit already closed with different facts: {unit_id}")
+        raise WevalError(f"unit already closed: {unit_id}")
+    observed_at = now_iso()
+    key = args.key or uuid.uuid4().hex
+    children = children_of(con, unit_id)
+    effort = attach_execution_on_close(con, unit, args, observed_at)
+    closed_status = "abandoned" if stopped else "closed"
+    receipt = build_receipt(
+        unit,
+        outcome,
+        facts,
+        children,
+        observed_at,
+        closed_status,
+        effort,
+        stopped=stopped,
+    )
+    insert_event(
+        con,
+        unit_id=unit_id,
+        parent_id=unit["parent_id"],
+        workflow=unit["workflow"],
+        kind="resolve",
+        occurred_at=None,
+        observed_at=observed_at,
+        source="weval",
+        operation_key=f"{key}#resolve",
+        payload={"outcome": outcome, "facts": facts or {}},
+    )
+    insert_event(
+        con,
+        unit_id=unit_id,
+        parent_id=unit["parent_id"],
+        workflow=unit["workflow"],
+        kind="close",
+        occurred_at=None,
+        observed_at=observed_at,
+        source="weval",
+        operation_key=f"{key}#close",
+        payload={
+            "status": closed_status,
+            "outcome": outcome,
+            "facts": facts or {},
+            "receipt": receipt,
+        },
+    )
+    con.execute(
+        "UPDATE bindings SET active = 0, released_at = ? WHERE unit_id = ? AND active = 1",
+        (observed_at, unit_id),
+    )
+    return {
+        "enabled": True,
+        "action": "abandoned" if stopped else "closed",
+        "unit_id": unit_id,
+        "receipt": receipt,
+        "wrote": True,
+    }
+
+
+def parse_facts(raw: str | None) -> dict | None:
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise WevalError(f"--facts must be valid JSON: {exc}")
+    if not isinstance(value, dict):
+        raise WevalError("--facts must be a JSON object")
+    return value
+
+
+def cmd_close(args: argparse.Namespace) -> dict:
+    con = open_store()
+    try:
+        with transaction(con):
+            return close_unit(con, args.unit, args, stopped=False)
+    finally:
+        con.close()
+
+
+def cmd_stop(args: argparse.Namespace) -> dict:
+    con = open_store()
+    try:
+        with transaction(con):
+            return close_unit(con, args.unit, args, stopped=True)
+    finally:
+        con.close()
+
+
+def cmd_suspend(args: argparse.Namespace) -> dict:
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.unit)
+            if unit is None:
+                raise WevalError(f"unit not found: {args.unit}")
+            if unit["status"] in ("closed", "abandoned"):
+                raise WevalError(f"unit already closed: {args.unit}")
+            if unit["status"] == "suspended":
+                return {"enabled": True, "action": "duplicate_suspend_noop", "unit_id": unit["unit_id"], "status": "suspended"}
+            observed_at = now_iso()
+            key = args.key or "suspend:" + uuid.uuid4().hex
+            insert_event(
+                con,
+                unit_id=unit["unit_id"],
+                parent_id=unit["parent_id"],
+                workflow=unit["workflow"],
+                kind="suspend",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=key,
+                payload={"reason": args.reason or ""},
+            )
+            return {"enabled": True, "action": "suspended", "unit_id": unit["unit_id"], "status": "suspended"}
+    finally:
+        con.close()
+
+
+def cmd_resume(args: argparse.Namespace) -> dict:
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.unit)
+            if unit is None:
+                raise WevalError(f"unit not found: {args.unit}")
+            if unit["status"] in ("closed", "abandoned"):
+                raise WevalError(f"unit already closed: {args.unit}")
+            if unit["status"] == "open":
+                return {"enabled": True, "action": "duplicate_resume_noop", "unit_id": unit["unit_id"], "status": "open"}
+            observed_at = now_iso()
+            key = args.key or "resume:" + uuid.uuid4().hex
+            _, created = insert_event(
+                con,
+                unit_id=unit["unit_id"],
+                parent_id=unit["parent_id"],
+                workflow=unit["workflow"],
+                kind="resume",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=key,
+                payload={"session_id": args.session, "reason": args.reason or ""},
+            )
+            return {
+                "enabled": True,
+                "action": "resumed" if created else "duplicate_resume_noop",
+                "unit_id": unit["unit_id"],
+                "status": "open",
+            }
+    finally:
+        con.close()
+
+
+def open_read_store_required() -> sqlite3.Connection:
+    con = open_store_ro_if_exists()
+    if con is None:
+        raise WevalError("no store yet")
+    return con
+
+
+def cmd_report(args: argparse.Namespace) -> dict:
+    con = open_read_store_required()
+    try:
+        unit = project_unit(con, args.unit)
+        if unit is None:
+            raise WevalError(f"unit not found: {args.unit}")
+        if unit.get("receipt"):
+            return {"enabled": True, "view": "close_snapshot", "unit_id": unit["unit_id"], "receipt": unit["receipt"]}
+        return {
+            "enabled": True,
+            "view": "live",
+            "unit": {
+                key: unit[key]
+                for key in (
+                    "unit_id",
+                    "workflow",
+                    "kind",
+                    "purpose",
+                    "status",
+                    "outcome",
+                    "opened_at",
+                    "last_activity",
+                    "event_count",
+                )
+            },
+        }
+    finally:
+        con.close()
+
+
+def cmd_history(args: argparse.Namespace) -> dict:
+    con = open_read_store_required()
+    try:
+        params: list[object] = []
+        where = "c.kind = 'close'"
+        if args.workflow:
+            workflow = validate_workflow(args.workflow)
+            where += " AND c.workflow = ?"
+            params.append(workflow)
+        rows = con.execute(
+            f"SELECT c.unit_id, c.payload FROM events c WHERE {where} "
+            "AND c.seq = (SELECT MAX(seq) FROM events x WHERE x.unit_id = c.unit_id AND x.kind = 'close') "
+            "ORDER BY c.seq DESC LIMIT ?",
+            (*params, args.limit),
+        ).fetchall()
+        items = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            receipt = payload.get("receipt", {})
+            items.append(receipt)
+        return {"enabled": True, "items": items}
+    finally:
+        con.close()
+
+
+def cmd_open_items(args: argparse.Namespace) -> dict:
+    con = open_read_store_required()
+    try:
+        ids = [
+            r["unit_id"]
+            for r in con.execute(
+                "SELECT DISTINCT unit_id FROM events WHERE kind = 'open' ORDER BY seq"
+            ).fetchall()
+        ]
+        items = []
+        for unit_id in ids:
+            unit = project_unit(con, unit_id)
+            if unit and unit["status"] in ("open", "suspended"):
+                items.append(
+                    {
+                        key: unit[key]
+                        for key in (
+                            "unit_id",
+                            "workflow",
+                            "kind",
+                            "purpose",
+                            "parent_id",
+                            "status",
+                            "opened_at",
+                            "last_activity",
+                        )
+                    }
+                )
+        return {"enabled": True, "items": items}
+    finally:
+        con.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="weval", description="workflow work receipts companion")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    for name in ("enable", "disable"):
+        c = sub.add_parser(name, help=f"{name} default measurement for a workflow")
+        c.add_argument("workflow")
+
+    sub.add_parser("status", help="show config, activation defaults and live continuations")
+
+    op = sub.add_parser("open", help="open a root unit or resume a live continuation by locator")
+    op.add_argument("--workflow", required=True)
+    op.add_argument("--kind", required=True)
+    op.add_argument("--locator", required=True)
+    op.add_argument("--session", required=True)
+    op.add_argument("--purpose", default=None)
+    op.add_argument("--marker", default=None)
+    op.add_argument("--key", default=None)
+    op.add_argument("--on", action="store_true")
+    op.add_argument("--off", action="store_true")
+
+    st = sub.add_parser("start", help="start a child unit before doing work")
+    st.add_argument("--parent", required=True)
+    st.add_argument("--kind", required=True)
+    st.add_argument("--session", required=True)
+    st.add_argument("--purpose", default=None)
+    st.add_argument("--marker", default=None)
+    st.add_argument("--key", default=None)
+
+    for name in ("finish", "close"):
+        c = sub.add_parser(name, help="close a work unit and return its receipt")
+        c.add_argument("--unit", required=True)
+        c.add_argument("--outcome", required=True)
+        c.add_argument("--key", default=None)
+        c.add_argument("--facts", default=None)
+        c.add_argument("--close-marker", default=None)
+        c.add_argument("--opencode-db", default=None)
+
+    stop = sub.add_parser("stop", help="stop collection and close the unit as abandoned")
+    stop.add_argument("--unit", required=True)
+    stop.add_argument("--key", default=None)
+    stop.add_argument("--facts", default=None)
+
+    sus = sub.add_parser("suspend", help="suspend a live unit")
+    sus.add_argument("--unit", required=True)
+    sus.add_argument("--key", default=None)
+    sus.add_argument("--reason", default=None)
+
+    res = sub.add_parser("resume", help="resume a suspended unit")
+    res.add_argument("--unit", required=True)
+    res.add_argument("--session", required=True)
+    res.add_argument("--key", default=None)
+    res.add_argument("--reason", default=None)
+
+    rep = sub.add_parser("report", help="show a unit receipt or live state")
+    rep.add_argument("unit")
+
+    hist = sub.add_parser("history", help="list recent closed units")
+    hist.add_argument("--workflow", default=None)
+    hist.add_argument("--limit", type=int, default=10)
+
+    sub.add_parser("open-items", help="list live/unresolved units")
+
+    return p
+
+
+HANDLERS = {
+    "enable": cmd_enable,
+    "disable": cmd_enable,
+    "status": cmd_status,
+    "open": cmd_open,
+    "start": cmd_start,
+    "finish": cmd_close,
+    "close": cmd_close,
+    "stop": cmd_stop,
+    "suspend": cmd_suspend,
+    "resume": cmd_resume,
+    "report": cmd_report,
+    "history": cmd_history,
+    "open-items": cmd_open_items,
+}
+
+
+def render_human(command: str, result: dict) -> str:
+    if command in ("enable", "disable"):
+        return f"{result['workflow']}: default {'enabled' if result['enabled'] else 'disabled'} ({result['config']}); {result.get('note','')}"
+    if command == "status":
+        lines = [
+            f"config: {result['config']}",
+            f"data: {result['data_dir']} (store {'present' if result['store_exists'] else 'absent'})",
+            "defaults: " + (", ".join(f"{k}={'on' if v else 'off'}" for k, v in result["defaults"].items()) or "none"),
+        ]
+        for live in result.get("live_continuations", []):
+            lines.append(f"live: {live['workflow']} {live['unit_id']} {live['status']}")
+        return "\n".join(lines)
+    if command == "open":
+        if not result.get("enabled"):
+            return f"disabled ({result.get('reason')}) — no measurement written"
+        if result.get("action") == "opened":
+            return f"opened {result['workflow']} {result['kind']} {result['unit_id']}"
+        return f"{result['action']} {result['workflow']} {result['kind']} {result['unit_id']} ({result.get('reason')})"
+    if command == "start":
+        return f"started {result['kind']} {result['unit_id']} under {result['parent_id']}"
+    if command in ("finish", "close", "stop"):
+        return short_receipt_line(result["receipt"])
+    if command == "suspend":
+        return f"{result['unit_id']}: {result['status']}"
+    if command == "resume":
+        return f"{result['unit_id']}: {result['status']}"
+    if command == "report":
+        if "receipt" in result:
+            return short_receipt_line(result["receipt"])
+        u = result["unit"]
+        return f"{u['workflow']} {u['kind']} {u['unit_id']}: {u['status']} · outcome={u.get('outcome')} · last_activity={u['last_activity']}"
+    if command == "history":
+        if not result["items"]:
+            return "no closed units yet"
+        return "\n".join(short_receipt_line(r) for r in result["items"])
+    if command == "open-items":
+        if not result["items"]:
+            return "no live units"
+        return "\n".join(
+            f"{u['workflow']} {u['kind']} {u['unit_id']}: {u['status']} · last_activity={u['last_activity']}"
+            for u in result["items"]
+        )
+    return json.dumps(result, indent=2, sort_keys=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    handler = HANDLERS[args.command]
+    try:
+        result = handler(args)
+    except WevalError as exc:
+        print(f"weval: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError:
+        print("weval: no store yet", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))
+    else:
+        print(render_human(args.command, result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
