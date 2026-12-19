@@ -50,6 +50,12 @@ weval open-items
 
 `open` with an existing live locator resumes/attaches the same unit (timed-batch continuation), including when the workflow default is off but the continuation was enabled. Closing a parent flags any unresolved children instead of silently converting them. Reusing a locator after a close starts a new generation.
 
+## Hunting adapter
+
+When `hunting` evals are enabled (`weval enable hunting`), the skill calls the thin adapter commands `weval hunting open|target|result|suspend|close` at its existing boundaries. The boundary contract and mapping guidance live in `docs/adapters/hunting.md`; the skill instruction is only a conditional entry rule plus a pointer to that sheet. When disabled, no adapter calls or writes occur. Workflow tools (`hunting_state.py record`, `claims-log`, record artifacts, `sync.sh`) are unchanged.
+
+`hunting` receipts include the outcome partition (`selection`, `execution`, `confirmation_basis`, `record`, `sync`), confirmed vs assertion-only sends, record linkage, sync failures, unresolved cycles, measured direct effort and coverage. Delayed invitation/cohort projections are not in this slice.
+
 ## Tests
 
 ```sh
@@ -57,4 +63,4 @@ cd ~/Documents/workflow-evals
 python3 -m unittest discover -s tests -v
 ```
 
-Includes the task-1 opencode seam tests plus foundation lifecycle, idempotency, continuation, corrupt-store and execution-capture tests. Python standard library only (3.9+), SQLite.
+Includes task-1 opencode seam tests, foundation lifecycle/idempotency/continuation/corrupt-store tests, and the hunting adapter slice tests (outcomes, REC verification, timed continuation, read-only execution capture). Python standard library only (3.9+), SQLite.

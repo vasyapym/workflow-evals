@@ -86,21 +86,63 @@ def find_anchor(con: sqlite3.Connection, session_id: str, marker: str) -> dict:
     }
 
 
+def find_running_anchor(con: sqlite3.Connection, session_id: str, phrase: str) -> dict:
+    """Find the unique currently running shell tool part whose command contains phrase."""
+    if not phrase:
+        raise SystemExit("probe: phrase must not be empty")
+    rows = con.execute(
+        """
+        SELECT message_id, session_id, ordinal, call_id, time_created, time_updated,
+               json_extract(data, '$.name') AS tool_name,
+               json_extract(data, '$.state.status') AS status,
+               json_extract(data, '$.time.created') AS part_created,
+               json_extract(data, '$.time.ran') AS ran_ms,
+               json_extract(data, '$.time.completed') AS completed_ms
+        FROM session_part
+        WHERE session_id = ? AND type = 'tool'
+          AND json_extract(data, '$.state.status') = 'running'
+          AND instr(coalesce(json_extract(data, '$.state.input.command'), ''), ?) > 0
+        """,
+        (session_id, phrase),
+    ).fetchall()
+    if len(rows) != 1:
+        raise SystemExit(
+            f"probe: expected exactly 1 running tool part matching phrase in session {session_id}, found {len(rows)}"
+        )
+    row = rows[0]
+    if row["ran_ms"] is None:
+        raise SystemExit("probe: running anchor tool part has no execution-start time (time.ran)")
+    return {
+        "message_id": row["message_id"],
+        "ordinal": row["ordinal"],
+        "call_id": row["call_id"],
+        "tool_name": row["tool_name"],
+        "status": row["status"],
+        "part_created_ms": row["part_created"],
+        "ran_ms": row["ran_ms"],
+        "completed_ms": row["completed_ms"],
+        "key": tool_key(row["call_id"], row["message_id"], row["ordinal"]),
+        "source": "unique running tool part matching phrase in state.input.command",
+    }
+
+
 def tool_key(call_id: str | None, message_id: str, ordinal: int) -> str:
     if call_id:
         return f"call:{call_id}"
     return f"row:{message_id}:{ordinal}"
 
 
-def load_tool_rows(con: sqlite3.Connection, session_id: str) -> list[dict]:
+def load_tool_rows(con: sqlite3.Connection, session_id: str, with_command: bool = False) -> list[dict]:
+    command_sql = ", json_extract(data, '$.state.input.command') AS command_text" if with_command else ""
     rows = con.execute(
-        """
+        f"""
         SELECT message_id, ordinal, call_id, time_created,
                json_extract(data, '$.name') AS tool_name,
                json_extract(data, '$.state.status') AS status,
                json_extract(data, '$.time.created') AS part_created,
                json_extract(data, '$.time.ran') AS ran_ms,
                json_extract(data, '$.time.completed') AS completed_ms
+               {command_sql}
         FROM session_part
         WHERE session_id = ? AND type = 'tool'
         ORDER BY time_created, message_id, ordinal
@@ -109,20 +151,21 @@ def load_tool_rows(con: sqlite3.Connection, session_id: str) -> list[dict]:
     ).fetchall()
     out = []
     for r in rows:
-        out.append(
-            {
-                "message_id": r["message_id"],
-                "ordinal": r["ordinal"],
-                "call_id": r["call_id"],
-                "key": tool_key(r["call_id"], r["message_id"], r["ordinal"]),
-                "tool_name": r["tool_name"],
-                "status": r["status"],
-                "row_created_ms": r["time_created"],
-                "part_created_ms": r["part_created"],
-                "ran_ms": r["ran_ms"],
-                "completed_ms": r["completed_ms"],
-            }
-        )
+        item = {
+            "message_id": r["message_id"],
+            "ordinal": r["ordinal"],
+            "call_id": r["call_id"],
+            "key": tool_key(r["call_id"], r["message_id"], r["ordinal"]),
+            "tool_name": r["tool_name"],
+            "status": r["status"],
+            "row_created_ms": r["time_created"],
+            "part_created_ms": r["part_created"],
+            "ran_ms": r["ran_ms"],
+            "completed_ms": r["completed_ms"],
+        }
+        if with_command:
+            item["command_text"] = r["command_text"] or ""
+        out.append(item)
     return out
 
 
@@ -138,21 +181,22 @@ def dedupe_tools(rows: list[dict]) -> list[dict]:
         completions = [r["completed_ms"] for r in group if r["completed_ms"] is not None]
         group_sorted = sorted(group, key=lambda r: status_rank.get(r["status"], 9))
         first = group_sorted[0]
-        out.append(
-            {
-                "key": key,
-                "call_id": first["call_id"],
-                "message_id": first["message_id"],
-                "ordinal": first["ordinal"],
-                "tool_name": first["tool_name"],
-                "status": first["status"],
-                "row_created_ms": min(r["row_created_ms"] for r in group),
-                "part_created_ms": first["part_created_ms"],
-                "ran_ms": min(starts) if starts else None,
-                "completed_ms": max(completions) if completions else None,
-                "source_rows": len(group),
-            }
-        )
+        item = {
+            "key": key,
+            "call_id": first["call_id"],
+            "message_id": first["message_id"],
+            "ordinal": first["ordinal"],
+            "tool_name": first["tool_name"],
+            "status": first["status"],
+            "row_created_ms": min(r["row_created_ms"] for r in group),
+            "part_created_ms": first["part_created_ms"],
+            "ran_ms": min(starts) if starts else None,
+            "completed_ms": max(completions) if completions else None,
+            "source_rows": len(group),
+        }
+        if "command_text" in first:
+            item["command_text"] = first.get("command_text", "")
+        out.append(item)
     out.sort(key=lambda r: (r["ran_ms"] is None, r["ran_ms"] or 0, r["row_created_ms"], r["key"]))
     return out
 
@@ -174,15 +218,25 @@ def union_ms(intervals: list[tuple[int, int]]) -> int:
     return total
 
 
-def compute_slice(con: sqlite3.Connection, state: dict, close_anchor: dict) -> dict:
+def compute_slice(
+    con: sqlite3.Connection,
+    state: dict,
+    close_anchor: dict,
+    collector_phrases: tuple[str, ...] = (),
+) -> dict:
     session_id = state["session_id"]
     left = state["left_ms"]
     right = close_anchor["ran_ms"]
     if right < left:
         raise SystemExit("probe: close anchor precedes open anchor")
 
-    tools = dedupe_tools(load_tool_rows(con, session_id))
+    tools = dedupe_tools(load_tool_rows(con, session_id, with_command=bool(collector_phrases)))
     collector_keys = {state["open_anchor"]["key"], close_anchor["key"]}
+    if collector_phrases:
+        for t in tools:
+            command = t.get("command_text", "")
+            if any(phrase in command for phrase in collector_phrases):
+                collector_keys.add(t["key"])
 
     in_slice = [t for t in tools if t["ran_ms"] is not None and left <= t["ran_ms"] < right]
     business = [t for t in in_slice if t["key"] not in collector_keys]

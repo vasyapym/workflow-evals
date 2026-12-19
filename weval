@@ -368,6 +368,8 @@ def project_unit(con: sqlite3.Connection, unit_id: str) -> dict | None:
         "parent_id": open_row["parent_id"],
         "session_id": op.get("session_id"),
         "open_marker": op.get("open_marker"),
+        "open_anchor": op.get("open_anchor"),
+        "reference_key": op.get("reference_key"),
         "locator_key": op.get("locator_key"),
         "opened_at": open_row["observed_at"],
         "status": status,
@@ -397,13 +399,86 @@ def children_of(con: sqlite3.Connection, unit_id: str) -> list[dict]:
 
 # ---------- execution capture ----------
 
+def opencode_db_arg(args: argparse.Namespace | None) -> Path:
+    value = (
+        (getattr(args, "opencode_db", None) if args is not None else None)
+        or os.environ.get("WEVAL_OPENCODE_DB")
+        or DEFAULT_OPENCODE_DB
+    )
+    return probe.db_path(value)
+
+
+def report_to_effort(report: dict) -> dict:
+    return {
+        "coverage": report["coverage"]["intervals"],
+        "anchors": report["coverage"]["anchors"],
+        "provisional": report["coverage"]["provisional"],
+        "elapsed_ms": report["elapsed_ms"],
+        "elapsed_s": report["elapsed_s"],
+        "agent_active_ms": report["agent_active_ms"],
+        "agent_active_s": report["agent_active_s"],
+        "business_tools": report["business_tools"],
+        "business_tool_statuses": report["business_tool_statuses"],
+        "measurement_calls": report["measurement_calls_in_slice"],
+        "attempted_error_no_run": report["attempted_error_no_run"],
+        "streaming_unstarted": report["streaming_unstarted"],
+        "assistant_intervals": report["assistant_intervals"],
+        "tool_intervals": report["tool_intervals"],
+    }
+
+
+def find_self_anchor(session_id: str, phrase: str, args: argparse.Namespace | None) -> dict | None:
+    try:
+        con = probe.connect_ro(opencode_db_arg(args))
+        try:
+            probe.require_schema(con)
+            return probe.find_running_anchor(con, session_id, phrase)
+        finally:
+            con.close()
+    except (SystemExit, OSError, sqlite3.Error):
+        return None
+
+
+def slice_effort(
+    unit_id: str,
+    session_id: str,
+    open_anchor: dict | None,
+    close_anchor: dict | None,
+    args: argparse.Namespace | None,
+) -> tuple[dict, dict | None]:
+    if not open_anchor or not close_anchor:
+        return make_effort_unavailable("no execution boundary anchors"), None
+    try:
+        con = probe.connect_ro(opencode_db_arg(args))
+        try:
+            probe.require_schema(con)
+            state = {
+                "session_id": session_id,
+                "left_ms": open_anchor["ran_ms"],
+                "open_anchor": open_anchor,
+            }
+            report = probe.compute_slice(con, state, close_anchor, collector_phrases=("weval",))
+        finally:
+            con.close()
+    except (SystemExit, OSError, sqlite3.Error):
+        return make_effort_unavailable("execution capture failed"), None
+    fact = {
+        "unit_id": unit_id,
+        "session_id": session_id,
+        "left_ms": report["left_ms"],
+        "right_ms": report["right_ms"],
+        "summary": report,
+    }
+    return report_to_effort(report), fact
+
+
 def capture_execution(unit: dict, close_marker: str | None, opencode_db: str | None) -> tuple[dict | None, dict | None]:
     """Return (receipt_effort, fact_row) for an enabled unit, or unavailable effort."""
     open_marker = unit.get("open_marker")
     session_id = unit.get("session_id")
     if not (open_marker and close_marker and session_id):
         return {"coverage": "unavailable", "reason": "no boundary markers"}, None
-    db = probe.db_path(opencode_db or DEFAULT_OPENCODE_DB)
+    db = opencode_db_arg(argparse.Namespace(opencode_db=opencode_db))
     try:
         con = probe.connect_ro(db)
         try:
@@ -420,23 +495,6 @@ def capture_execution(unit: dict, close_marker: str | None, opencode_db: str | N
             con.close()
     except (SystemExit, OSError, sqlite3.Error):
         return {"coverage": "unavailable", "reason": "execution capture failed"}, None
-
-    effort = {
-        "coverage": report["coverage"]["intervals"],
-        "anchors": report["coverage"]["anchors"],
-        "provisional": report["coverage"]["provisional"],
-        "elapsed_ms": report["elapsed_ms"],
-        "elapsed_s": report["elapsed_s"],
-        "agent_active_ms": report["agent_active_ms"],
-        "agent_active_s": report["agent_active_s"],
-        "business_tools": report["business_tools"],
-        "business_tool_statuses": report["business_tool_statuses"],
-        "measurement_calls": report["measurement_calls_in_slice"],
-        "attempted_error_no_run": report["attempted_error_no_run"],
-        "streaming_unstarted": report["streaming_unstarted"],
-        "assistant_intervals": report["assistant_intervals"],
-        "tool_intervals": report["tool_intervals"],
-    }
     fact_row = {
         "unit_id": unit["unit_id"],
         "session_id": session_id,
@@ -444,7 +502,62 @@ def capture_execution(unit: dict, close_marker: str | None, opencode_db: str | N
         "right_ms": report["right_ms"],
         "summary": report,
     }
-    return effort, fact_row
+    return report_to_effort(report), fact_row
+
+
+def latest_invocation_anchor(con: sqlite3.Connection, unit_id: str, session_id: str) -> dict | None:
+    rows = con.execute(
+        "SELECT kind, payload FROM events WHERE unit_id = ? "
+        "AND kind IN ('open','attach','resume','suspend') ORDER BY seq DESC",
+        (unit_id,),
+    ).fetchall()
+    for row in rows:
+        if row["kind"] == "suspend":
+            return None
+        payload = json.loads(row["payload"])
+        if row["kind"] in ("open", "attach", "resume"):
+            if payload.get("session_id") != session_id:
+                return None
+            return payload.get("open_anchor")
+    return None
+
+
+def aggregate_effort(con: sqlite3.Connection, unit_id: str, current_fact: dict | None = None) -> dict:
+    rows = con.execute(
+        "SELECT summary FROM execution_facts WHERE unit_id = ? ORDER BY id", (unit_id,)
+    ).fetchall()
+    reports = [json.loads(r["summary"]) for r in rows]
+    if current_fact:
+        reports = [current_fact["summary"]] + reports
+    if not reports:
+        return make_effort_unavailable("no execution slice captured")
+    status_totals: dict[str, int] = {}
+    for report in reports:
+        for name, count in report.get("business_tool_statuses", {}).items():
+            status_totals[name] = status_totals.get(name, 0) + count
+    active_ms = sum(r["agent_active_ms"] for r in reports)
+    elapsed_ms = max(r["right_ms"] for r in reports) - min(r["left_ms"] for r in reports)
+    provisional = any(r["coverage"]["provisional"] for r in reports)
+    any_partial = any(r["coverage"]["intervals"] != "exact_scoped" for r in reports)
+    anchors_ok = all(r["coverage"]["anchors"] == "exact_scoped" for r in reports)
+    return {
+        "coverage": "partial" if (provisional or any_partial) else "exact_scoped",
+        "anchors": "exact_scoped" if anchors_ok else "partial",
+        "provisional": provisional,
+        "elapsed_ms": elapsed_ms,
+        "elapsed_s": round(elapsed_ms / 1000.0, 3),
+        "agent_active_ms": active_ms,
+        "agent_active_s": round(active_ms / 1000.0, 3),
+        "business_tools": sum(r["business_tools"] for r in reports),
+        "business_tool_statuses": status_totals,
+        "measurement_calls": sum(r["measurement_calls_in_slice"] for r in reports),
+        "attempted_error_no_run": sum(r["attempted_error_no_run"] for r in reports),
+        "streaming_unstarted": sum(r["streaming_unstarted"] for r in reports),
+        "assistant_intervals": sum(r["assistant_intervals"] for r in reports),
+        "tool_intervals": sum(r["tool_intervals"] for r in reports),
+        "slices": len(reports),
+        "elapsed_includes_slice_gaps": len(reports) > 1,
+    }
 
 
 def make_effort_unavailable(reason: str) -> dict:
@@ -460,6 +573,7 @@ def build_receipt(
     closed_status: str,
     effort: dict,
     stopped: bool = False,
+    extra: dict | None = None,
 ) -> dict:
     outcomes: dict[str, int] = {}
     statuses: dict[str, int] = {}
@@ -473,7 +587,7 @@ def build_receipt(
     opened_ms = iso_to_ms(unit["opened_at"])
     closed_ms = iso_to_ms(closed_at)
     duration_ms = (closed_ms - opened_ms) if (opened_ms is not None and closed_ms is not None) else None
-    return {
+    receipt = {
         "schema": SCHEMA_VERSION,
         "unit_id": unit["unit_id"],
         "workflow": unit["workflow"],
@@ -495,6 +609,9 @@ def build_receipt(
         "effort": effort,
         "partial_observation": bool(stopped),
     }
+    if extra:
+        receipt.update(extra)
+    return receipt
 
 
 def insert_execution_fact(con: sqlite3.Connection, fact: dict, observed_at: str) -> None:
@@ -774,14 +891,26 @@ def attach_execution_on_close(
     return effort
 
 
-def close_unit(con: sqlite3.Connection, unit_id: str, args: argparse.Namespace, stopped: bool = False) -> dict:
+def close_unit(
+    con: sqlite3.Connection,
+    unit_id: str,
+    args: argparse.Namespace,
+    stopped: bool = False,
+    *,
+    outcome_override: str | None = None,
+    facts_override: dict | None = None,
+    effort_override: dict | None = None,
+    fact_override: dict | None = None,
+    key_override: str | None = None,
+    receipt_extra: dict | None = None,
+) -> dict:
     unit = project_unit(con, unit_id)
     if unit is None:
         raise WevalError(f"unit not found: {unit_id}")
-    outcome = "abandoned" if stopped else args.outcome
+    outcome = "abandoned" if stopped else (outcome_override if outcome_override is not None else args.outcome)
     if not outcome:
         raise WevalError("outcome is required")
-    facts = parse_facts(getattr(args, "facts", None))
+    facts = facts_override if facts_override is not None else parse_facts(getattr(args, "facts", None))
     if unit["status"] in ("closed", "abandoned"):
         existing = unit.get("receipt")
         if existing and existing.get("outcome") == outcome:
@@ -790,9 +919,14 @@ def close_unit(con: sqlite3.Connection, unit_id: str, args: argparse.Namespace, 
             raise WevalError(f"unit already closed with different facts: {unit_id}")
         raise WevalError(f"unit already closed: {unit_id}")
     observed_at = now_iso()
-    key = args.key or uuid.uuid4().hex
+    key = key_override or getattr(args, "key", None) or uuid.uuid4().hex
     children = children_of(con, unit_id)
-    effort = attach_execution_on_close(con, unit, args, observed_at)
+    if effort_override is not None:
+        effort = effort_override
+        if fact_override is not None:
+            insert_execution_fact(con, fact_override, observed_at)
+    else:
+        effort = attach_execution_on_close(con, unit, args, observed_at)
     closed_status = "abandoned" if stopped else "closed"
     receipt = build_receipt(
         unit,
@@ -803,6 +937,7 @@ def close_unit(con: sqlite3.Connection, unit_id: str, args: argparse.Namespace, 
         closed_status,
         effort,
         stopped=stopped,
+        extra=receipt_extra,
     )
     insert_event(
         con,
@@ -1036,6 +1171,560 @@ def cmd_open_items(args: argparse.Namespace) -> dict:
         con.close()
 
 
+# ---------- hunting vertical slice ----------
+
+HUNTING_PURPOSES = ("apply", "dry", "follow_up", "mixed")
+HUNTING_TARGET_PURPOSES = ("apply", "dry", "follow_up", "search", "mixed")
+SELECTIONS = ("proceed", "skip", "unresolved", "not_applicable")
+EXECUTIONS = (
+    "submitted_confirmed",
+    "submission_uncertain",
+    "failed",
+    "blocked",
+    "draft_ready",
+    "follow_up_done",
+    "no_action",
+    "not_attempted",
+    "unknown",
+)
+CONFIRMATION_BASES = (
+    "observed_submission_confirmation",
+    "subsequently_corroborated",
+    "workflow_assertion_only",
+    "unknown",
+    "not_applicable",
+)
+RECORD_STATUSES = ("linked", "missing", "not_applicable", "unknown")
+SYNC_STATUSES = ("ok", "failed", "unknown", "not_applicable")
+RUN_OUTCOMES = ("completed", "partial", "blocked", "abandoned", "unknown")
+
+
+def hunting_root(args: argparse.Namespace) -> Path:
+    value = getattr(args, "hunting_root", None) or os.environ.get("HUNTING_ROOT") or "~/Documents/hunting"
+    return Path(value).expanduser().resolve()
+
+
+def normalize_record_artifact(raw: str) -> str | None:
+    value = raw.strip()
+    if value.startswith("artifact:"):
+        value = value[len("artifact:"):]
+    value = value.split("#", 1)[0]
+    if not value:
+        return None
+    path = Path(value)
+    if path.is_absolute():
+        return None
+    parts = [part for part in path.parts if part not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
+
+def verify_record_artifact(raw: str, root: Path) -> tuple[bool, str | None]:
+    relative = normalize_record_artifact(raw)
+    if not relative:
+        return False, None
+    artifact = root / relative
+    ledger = root / "state" / "claims-log.md"
+    if not artifact.is_file() or not ledger.is_file():
+        return False, relative
+    pointer = f"artifact:{relative}"
+    try:
+        lines = ledger.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False, relative
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("Format:") or stripped.startswith("NOTE"):
+            continue
+        if pointer in line:
+            return True, relative
+    return False, relative
+
+
+def hunting_measures(children: list[dict]) -> dict:
+    selection: dict[str, int] = {}
+    execution: dict[str, int] = {}
+    record: dict[str, int] = {}
+    sync: dict[str, int] = {}
+    started = 0
+    closed = 0
+    unresolved = 0
+    confirmed = 0
+    assertion_only = 0
+    confirmed_unrecorded = 0
+    uncertain = 0
+    for child in children:
+        if child.get("kind") != "target_cycle":
+            continue
+        started += 1
+        receipt = child.get("receipt")
+        if not receipt:
+            unresolved += 1
+            continue
+        closed += 1
+        facts = receipt.get("facts", {})
+
+        def bump(bucket: dict[str, int], key: str) -> None:
+            bucket[key] = bucket.get(key, 0) + 1
+
+        bump(selection, str(facts.get("selection", "unknown")))
+        bump(execution, str(facts.get("execution", "unknown")))
+        bump(record, str(facts.get("record", "unknown")))
+        bump(sync, str(facts.get("sync", "unknown")))
+        if facts.get("execution") == "submitted_confirmed":
+            basis = facts.get("confirmation_basis")
+            if basis in ("observed_submission_confirmation", "subsequently_corroborated"):
+                confirmed += 1
+                if facts.get("record") != "linked":
+                    confirmed_unrecorded += 1
+            else:
+                assertion_only += 1
+        if facts.get("execution") == "submission_uncertain":
+            uncertain += 1
+    proceed = selection.get("proceed", 0)
+    return {
+        "targets_started": started,
+        "targets_terminal": closed,
+        "targets_unresolved": unresolved,
+        "selection": selection,
+        "execution": execution,
+        "record": record,
+        "sync": sync,
+        "confirmed_new_sends": confirmed,
+        "assertion_only_sends": assertion_only,
+        "confirmed_unrecorded": confirmed_unrecorded,
+        "uncertain_submissions": uncertain,
+        "proceed_cycles": proceed,
+        "execution_rate": round(confirmed / proceed, 4) if proceed else None,
+        "operational_yield": round(confirmed / started, 4) if started else None,
+    }
+
+
+def cmd_hunting_open(args: argparse.Namespace) -> dict:
+    loc = locator_key(args.locator) if args.locator else "loc_" + uuid.uuid4().hex
+    activation_loc = loc if args.locator else None
+    enabled, reason = resolve_activation("hunting", args.on, args.off, activation_loc)
+    if not enabled:
+        return {"enabled": False, "workflow": "hunting", "action": "disabled", "reason": reason}
+    observed_at = now_iso()
+    open_anchor = find_self_anchor(args.session, "weval hunting open", args)
+    con = open_store()
+    try:
+        with transaction(con):
+            live = find_live_binding(con, "hunting", loc) if args.locator else None
+            if live:
+                unit = project_unit(con, live["unit_id"])
+                event_key = args.key or "resume:" + uuid.uuid4().hex
+                _, created = insert_event(
+                    con,
+                    unit_id=unit["unit_id"],
+                    parent_id=unit["parent_id"],
+                    workflow="hunting",
+                    kind="resume" if unit["status"] == "suspended" else "attach",
+                    occurred_at=None,
+                    observed_at=observed_at,
+                    source="weval",
+                    operation_key=event_key,
+                    payload={
+                        "session_id": args.session,
+                        "open_anchor": open_anchor,
+                        "activation_reason": reason,
+                    },
+                )
+                attached = project_unit(con, unit["unit_id"])
+                return {
+                    "enabled": True,
+                    "workflow": "hunting",
+                    "action": "resumed" if unit["status"] == "suspended" else "attached",
+                    "run_id": unit["unit_id"],
+                    "unit_id": unit["unit_id"],
+                    "purpose": attached["purpose"],
+                    "status": attached["status"],
+                    "reason": reason,
+                    "wrote": created,
+                    "anchor_captured": bool(open_anchor),
+                }
+            payload = {
+                "unit_kind": "run",
+                "purpose": args.purpose,
+                "locator_key": loc,
+                "session_id": args.session,
+                "open_marker": None,
+                "open_anchor": open_anchor,
+            }
+            if args.key:
+                existing_row = event_by_key(con, args.key)
+                if existing_row is not None:
+                    if (
+                        existing_row["kind"] == "open"
+                        and existing_row["workflow"] == "hunting"
+                        and existing_row["parent_id"] is None
+                        and json.loads(existing_row["payload"]) == payload
+                    ):
+                        existing = project_unit(con, existing_row["unit_id"])
+                        return {
+                            "enabled": True,
+                            "workflow": "hunting",
+                            "action": "duplicate_open_noop",
+                            "run_id": existing_row["unit_id"],
+                            "unit_id": existing_row["unit_id"],
+                            "purpose": existing["purpose"],
+                            "status": existing["status"],
+                            "reason": reason,
+                            "wrote": False,
+                        }
+                    raise WevalError(f"conflicting duplicate operation key: {args.key}")
+            unit_id = "u_" + uuid.uuid4().hex[:16]
+            row, created = insert_event(
+                con,
+                unit_id=unit_id,
+                parent_id=None,
+                workflow="hunting",
+                kind="open",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=args.key or "open:" + uuid.uuid4().hex,
+                payload=payload,
+            )
+            real_unit_id = row["unit_id"]
+            con.execute(
+                "INSERT INTO bindings (workflow, locator_key, unit_id, created_at, active) VALUES (?,?,?,?,1) "
+                "ON CONFLICT(workflow, locator_key) DO UPDATE SET unit_id=excluded.unit_id, created_at=excluded.created_at, released_at=NULL, active=1",
+                ("hunting", loc, real_unit_id, observed_at),
+            )
+            return {
+                "enabled": True,
+                "workflow": "hunting",
+                "action": "opened",
+                "run_id": real_unit_id,
+                "unit_id": real_unit_id,
+                "purpose": args.purpose,
+                "status": "open",
+                "reason": reason,
+                "wrote": created,
+                "anchor_captured": bool(open_anchor),
+            }
+    finally:
+        con.close()
+
+
+def cmd_hunting_target(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            parent = project_unit(con, args.run)
+            if parent is None:
+                raise WevalError(f"run not found: {args.run}")
+            if parent["workflow"] != "hunting" or parent["kind"] != "run":
+                raise WevalError(f"unit is not a hunting run: {args.run}")
+            if parent["status"] in ("closed", "abandoned"):
+                raise WevalError(f"run is closed: {args.run}")
+            purpose = args.purpose or parent["purpose"]
+            if parent["purpose"] == "mixed" and not args.purpose:
+                raise WevalError("--purpose is required in a mixed run")
+            if purpose not in HUNTING_TARGET_PURPOSES:
+                raise WevalError(f"invalid target purpose: {purpose}")
+            reference_key = None
+            if args.reference:
+                reference_key = "ref_" + hashlib.sha256(args.reference.strip().encode("utf-8")).hexdigest()[:24]
+            if reference_key:
+                for child in children_of(con, args.run):
+                    if (
+                        child.get("kind") == "target_cycle"
+                        and child.get("reference_key") == reference_key
+                        and child["status"] in ("open", "suspended")
+                    ):
+                        open_anchor = find_self_anchor(args.session, "weval hunting target", args)
+                        _, created = insert_event(
+                            con,
+                            unit_id=child["unit_id"],
+                            parent_id=args.run,
+                            workflow="hunting",
+                            kind="resume" if child["status"] == "suspended" else "attach",
+                            occurred_at=None,
+                            observed_at=observed_at,
+                            source="weval",
+                            operation_key=args.key or "target-resume:" + uuid.uuid4().hex,
+                            payload={
+                                "session_id": args.session,
+                                "open_anchor": open_anchor,
+                            },
+                        )
+                        attached = project_unit(con, child["unit_id"])
+                        return {
+                            "enabled": True,
+                            "action": "resumed" if child["status"] == "suspended" else "attached",
+                            "cycle_id": child["unit_id"],
+                            "unit_id": child["unit_id"],
+                            "run_id": args.run,
+                            "purpose": attached["purpose"],
+                            "status": attached["status"],
+                            "wrote": created,
+                        }
+            open_anchor = find_self_anchor(args.session, "weval hunting target", args)
+            payload = {
+                "unit_kind": "target_cycle",
+                "purpose": purpose,
+                "session_id": args.session,
+                "open_marker": None,
+                "open_anchor": open_anchor,
+                "reference_key": reference_key,
+                "parent_kind": "run",
+            }
+            if args.key:
+                existing_row = event_by_key(con, args.key)
+                if existing_row is not None:
+                    if (
+                        existing_row["kind"] == "open"
+                        and existing_row["parent_id"] == args.run
+                        and existing_row["workflow"] == "hunting"
+                        and json.loads(existing_row["payload"]) == payload
+                    ):
+                        return {
+                            "enabled": True,
+                            "action": "duplicate_target_noop",
+                            "cycle_id": existing_row["unit_id"],
+                            "unit_id": existing_row["unit_id"],
+                            "run_id": args.run,
+                            "purpose": purpose,
+                            "status": "open",
+                            "wrote": False,
+                        }
+                    raise WevalError(f"conflicting duplicate operation key: {args.key}")
+            unit_id = "u_" + uuid.uuid4().hex[:16]
+            row, created = insert_event(
+                con,
+                unit_id=unit_id,
+                parent_id=args.run,
+                workflow="hunting",
+                kind="open",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=args.key or "target:" + uuid.uuid4().hex,
+                payload=payload,
+            )
+            return {
+                "enabled": True,
+                "action": "started",
+                "cycle_id": row["unit_id"],
+                "unit_id": row["unit_id"],
+                "run_id": args.run,
+                "purpose": purpose,
+                "status": "open",
+                "wrote": created,
+                "anchor_captured": bool(open_anchor),
+            }
+    finally:
+        con.close()
+
+
+def cmd_hunting_result(args: argparse.Namespace) -> dict:
+    if args.execution == "submitted_confirmed" and args.confirmation_basis in (None, "not_applicable"):
+        raise WevalError("--confirmation-basis is required for submitted_confirmed")
+    basis = args.confirmation_basis or "not_applicable"
+    record_ref = None
+    if args.record_artifact:
+        verified, relative = verify_record_artifact(args.record_artifact, hunting_root(args))
+        record_status = "linked" if verified else "missing"
+        if relative:
+            record_ref = "rec_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
+    elif args.record_status:
+        record_status = args.record_status
+    else:
+        record_status = "not_applicable"
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.cycle)
+            if unit is None:
+                raise WevalError(f"target cycle not found: {args.cycle}")
+            if unit["workflow"] != "hunting" or unit["kind"] != "target_cycle":
+                raise WevalError(f"unit is not a hunting target cycle: {args.cycle}")
+            facts = {
+                "purpose": unit.get("purpose"),
+                "selection": args.selection,
+                "execution": args.execution,
+                "confirmation_basis": basis,
+                "record": record_status,
+                "sync": args.sync,
+                "cause": args.cause or "",
+            }
+            if record_ref:
+                facts["record_ref"] = record_ref
+            key = args.key or f"result:{args.cycle}"
+            if unit["status"] in ("closed", "abandoned"):
+                res = close_unit(
+                    con,
+                    args.cycle,
+                    args,
+                    outcome_override=args.execution,
+                    facts_override=facts,
+                    effort_override=make_effort_unavailable("duplicate close"),
+                    key_override=key,
+                )
+                return {
+                    "enabled": True,
+                    "action": res["action"],
+                    "cycle_id": args.cycle,
+                    "unit_id": args.cycle,
+                    "run_id": unit["parent_id"],
+                    "receipt": res["receipt"],
+                }
+            open_anchor = latest_invocation_anchor(con, args.cycle, args.session) or unit.get("open_anchor")
+            close_anchor = find_self_anchor(args.session, "weval hunting result", args)
+            effort, fact = slice_effort(args.cycle, args.session, open_anchor, close_anchor, args)
+            res = close_unit(
+                con,
+                args.cycle,
+                args,
+                outcome_override=args.execution,
+                facts_override=facts,
+                effort_override=effort,
+                fact_override=fact,
+                key_override=key,
+                receipt_extra={
+                    "selection": args.selection,
+                    "execution": args.execution,
+                    "confirmation_basis": basis,
+                    "record": record_status,
+                    "sync": args.sync,
+                },
+            )
+            return {
+                "enabled": True,
+                "action": res["action"],
+                "cycle_id": args.cycle,
+                "unit_id": args.cycle,
+                "run_id": unit["parent_id"],
+                "receipt": res["receipt"],
+            }
+    finally:
+        con.close()
+
+
+def cmd_hunting_suspend(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.run)
+            if unit is None:
+                raise WevalError(f"run not found: {args.run}")
+            if unit["workflow"] != "hunting" or unit["kind"] != "run":
+                raise WevalError(f"unit is not a hunting run: {args.run}")
+            if unit["status"] in ("closed", "abandoned"):
+                raise WevalError(f"run is closed: {args.run}")
+            if unit["status"] == "suspended":
+                return {
+                    "enabled": True,
+                    "action": "duplicate_suspend_noop",
+                    "run_id": args.run,
+                    "unit_id": args.run,
+                    "status": "suspended",
+                    "slice_captured": False,
+                }
+            open_anchor = latest_invocation_anchor(con, args.run, args.session)
+            close_anchor = find_self_anchor(args.session, "weval hunting suspend", args)
+            effort, fact = slice_effort(args.run, args.session, open_anchor, close_anchor, args)
+            if fact:
+                insert_execution_fact(con, fact, observed_at)
+            insert_event(
+                con,
+                unit_id=args.run,
+                parent_id=unit["parent_id"],
+                workflow="hunting",
+                kind="suspend",
+                occurred_at=None,
+                observed_at=observed_at,
+                source="weval",
+                operation_key=args.key or "suspend:" + uuid.uuid4().hex,
+                payload={"reason": args.reason or "", "session_id": args.session, "slice_captured": bool(fact)},
+            )
+            return {
+                "enabled": True,
+                "action": "suspended",
+                "run_id": args.run,
+                "unit_id": args.run,
+                "status": "suspended",
+                "slice_captured": bool(fact),
+                "effort": effort,
+            }
+    finally:
+        con.close()
+
+
+def cmd_hunting_close(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    facts = parse_facts(args.facts) or {}
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.run)
+            if unit is None:
+                raise WevalError(f"run not found: {args.run}")
+            if unit["workflow"] != "hunting" or unit["kind"] != "run":
+                raise WevalError(f"unit is not a hunting run: {args.run}")
+            key = args.key or f"close:{args.run}"
+            if unit["status"] in ("closed", "abandoned"):
+                res = close_unit(
+                    con,
+                    args.run,
+                    args,
+                    outcome_override=args.outcome,
+                    facts_override=facts,
+                    effort_override=make_effort_unavailable("duplicate close"),
+                    key_override=key,
+                )
+                return {
+                    "enabled": True,
+                    "action": res["action"],
+                    "run_id": args.run,
+                    "unit_id": args.run,
+                    "receipt": res["receipt"],
+                }
+            open_anchor = latest_invocation_anchor(con, args.run, args.session)
+            close_anchor = find_self_anchor(args.session, "weval hunting close", args)
+            effort, fact = slice_effort(args.run, args.session, open_anchor, close_anchor, args)
+            aggregate = aggregate_effort(con, args.run, current_fact=fact)
+            measures = hunting_measures(children_of(con, args.run))
+            res = close_unit(
+                con,
+                args.run,
+                args,
+                outcome_override=args.outcome,
+                facts_override=facts,
+                effort_override=aggregate,
+                fact_override=fact,
+                key_override=key,
+                receipt_extra={"measures": measures},
+            )
+            return {
+                "enabled": True,
+                "action": res["action"],
+                "run_id": args.run,
+                "unit_id": args.run,
+                "receipt": res["receipt"],
+            }
+    finally:
+        con.close()
+
+
+def cmd_hunting(args: argparse.Namespace) -> dict:
+    handlers = {
+        "open": cmd_hunting_open,
+        "target": cmd_hunting_target,
+        "result": cmd_hunting_result,
+        "suspend": cmd_hunting_suspend,
+        "close": cmd_hunting_close,
+    }
+    return handlers[args.hunting_cmd](args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="weval", description="workflow work receipts companion")
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
@@ -1100,6 +1789,55 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("open-items", help="list live/unresolved units")
 
+    h = sub.add_parser("hunting", help="hunting workflow adapter")
+    hsub = h.add_subparsers(dest="hunting_cmd", required=True)
+
+    ho = hsub.add_parser("open", help="open or resume a hunting run")
+    ho.add_argument("--session", required=True)
+    ho.add_argument("--purpose", required=True, choices=HUNTING_PURPOSES)
+    ho.add_argument("--locator", default=None)
+    ho.add_argument("--key", default=None)
+    ho.add_argument("--on", action="store_true")
+    ho.add_argument("--off", action="store_true")
+    ho.add_argument("--opencode-db", default=None)
+
+    ht = hsub.add_parser("target", help="start or resume a target cycle")
+    ht.add_argument("--run", required=True)
+    ht.add_argument("--session", required=True)
+    ht.add_argument("--purpose", default=None, choices=HUNTING_TARGET_PURPOSES)
+    ht.add_argument("--reference", default=None)
+    ht.add_argument("--key", default=None)
+    ht.add_argument("--opencode-db", default=None)
+
+    hr = hsub.add_parser("result", help="record a target outcome and close the cycle")
+    hr.add_argument("--cycle", required=True)
+    hr.add_argument("--session", required=True)
+    hr.add_argument("--selection", required=True, choices=SELECTIONS)
+    hr.add_argument("--execution", required=True, choices=EXECUTIONS)
+    hr.add_argument("--confirmation-basis", default=None, choices=CONFIRMATION_BASES)
+    hr.add_argument("--record-artifact", default=None)
+    hr.add_argument("--record-status", default=None, choices=RECORD_STATUSES)
+    hr.add_argument("--sync", default="unknown", choices=SYNC_STATUSES)
+    hr.add_argument("--cause", default=None)
+    hr.add_argument("--hunting-root", default=None)
+    hr.add_argument("--key", default=None)
+    hr.add_argument("--opencode-db", default=None)
+
+    hs = hsub.add_parser("suspend", help="capture this invocation's slice and suspend a timed run")
+    hs.add_argument("--run", required=True)
+    hs.add_argument("--session", required=True)
+    hs.add_argument("--reason", default=None)
+    hs.add_argument("--key", default=None)
+    hs.add_argument("--opencode-db", default=None)
+
+    hc = hsub.add_parser("close", help="close a hunting run and return measures and receipt")
+    hc.add_argument("--run", required=True)
+    hc.add_argument("--session", required=True)
+    hc.add_argument("--outcome", required=True, choices=RUN_OUTCOMES)
+    hc.add_argument("--facts", default=None)
+    hc.add_argument("--key", default=None)
+    hc.add_argument("--opencode-db", default=None)
+
     return p
 
 
@@ -1117,12 +1855,59 @@ HANDLERS = {
     "report": cmd_report,
     "history": cmd_history,
     "open-items": cmd_open_items,
+    "hunting": cmd_hunting,
 }
 
 
-def render_human(command: str, result: dict) -> str:
+def short_effort(effort: dict | None) -> str:
+    if not effort or effort.get("coverage") == "unavailable":
+        return "effort unavailable (" + str((effort or {}).get("reason", "unknown")) + ")"
+    return (
+        f"{effort.get('business_tools')} tools · {effort.get('elapsed_s')}s elapsed · "
+        f"{effort.get('agent_active_s')}s active · coverage {effort.get('coverage')}"
+    )
+
+
+def render_hunting(result: dict, args: argparse.Namespace) -> str:
+    cmd = getattr(args, "hunting_cmd", None)
+    if cmd == "open":
+        if not result.get("enabled"):
+            return f"disabled ({result.get('reason')}) — no measurement written"
+        if result.get("action") == "opened":
+            return f"hunting run {result['run_id']} opened (purpose={result.get('purpose')}, reason={result.get('reason')})"
+        return f"hunting run {result['run_id']} {result.get('action')} (purpose={result.get('purpose')}, reason={result.get('reason')})"
+    if cmd == "target":
+        return f"hunting target {result['cycle_id']} {result.get('action')} under {result.get('run_id')} (purpose={result.get('purpose')})"
+    if cmd == "result":
+        r = result["receipt"]
+        return (
+            f"hunting target {result['cycle_id']}: {r.get('outcome')} · "
+            f"selection={r.get('selection')} · record={r.get('record')} · sync={r.get('sync')} · "
+            f"{short_effort(r.get('effort'))}"
+        )
+    if cmd == "suspend":
+        return f"hunting run {result['run_id']}: suspended · {short_effort(result.get('effort'))}"
+    if cmd == "close":
+        r = result["receipt"]
+        m = r.get("measures", {})
+        selection = m.get("selection", {})
+        execution = m.get("execution", {})
+        rate = m.get("execution_rate")
+        rate_txt = f"{round(rate * 100)}%" if rate is not None else "—"
+        return (
+            f"hunting run {r['unit_id']}: {r['status']} · {m.get('confirmed_new_sends', 0)} sent from "
+            f"{m.get('targets_started', 0)} targets · skip {selection.get('skip', 0)}, "
+            f"blocked {execution.get('blocked', 0)}, uncertain {m.get('uncertain_submissions', 0)} · "
+            f"{rate_txt} execution · {short_effort(r.get('effort'))}"
+        )
+    return json.dumps(result, indent=2, sort_keys=True)
+
+
+def render_human(command: str, result: dict, args: argparse.Namespace | None = None) -> str:
     if command in ("enable", "disable"):
         return f"{result['workflow']}: default {'enabled' if result['enabled'] else 'disabled'} ({result['config']}); {result.get('note','')}"
+    if command == "hunting":
+        return render_hunting(result, args)
     if command == "status":
         lines = [
             f"config: {result['config']}",
@@ -1179,7 +1964,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False))
     else:
-        print(render_human(args.command, result))
+        print(render_human(args.command, result, args))
     return 0
 
 
