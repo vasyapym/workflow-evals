@@ -22,6 +22,7 @@ Only the private data directory outside both workflow repositories and this tree
 
 - `events` — append-only logical journal (unit IDs, workflow/kind, timestamps, source, operation keys, lifecycle payloads, facts and close receipts). `bindings` indexes opaque locator hashes to live units for continuation. `execution_facts` keeps derived opencode effort summaries for captured slices. No letters, message text, tool inputs/outputs, reasoning, URLs or personal content are stored.
 - Raw locator strings are hashed before storage; receipts use opaque unit IDs. Config and store use private directory/file permissions (`0700`/`0600` where supported).
+- The store is **local only and outside both workflow repos and this repository**: a round does not save a log file into git, and nothing is uploaded or auto-committed. History survives on this machine as long as `~/.local/share/workflow-evals/evals.db` is kept; inspect it later with `weval report <unit>`, `weval history --workflow ...`, `weval friction --workflow ...`, or `weval compare ...`.
 - `workflow` default-off state, `enable`/`disable` config writes and corruption errors are explicit; a corrupt/unreadable store fails cleanly with no partial writes.
 
 ## Observed vs derived vs unknown
@@ -60,6 +61,15 @@ When `hunting` evals are enabled (`weval enable hunting`), the skill calls the t
 
 When `orchestrate` evals are enabled (`weval enable orchestrate`), the skill calls `weval orchestrate open|handover|receive|dispose|suspend|close` at its existing boundaries. The boundary contract lives in `docs/adapters/orchestrate.md`; the skill now only carries conditional boundary obligations and a pointer to that sheet. Hand-over registrations snapshot the brief profile at release; receive imports normal paste, saved-file, capture-only, repaired and refinement observations from existing reply/receipt artifacts (read-only, no re-acquisition, no content stored); dispose records the integration disposition and derives `clean|recovered|partial|lost|unresolved|withdrawn`; round close returns the outcome partition, dispositions, contributing deliveries, gate state and whole-round effort ratios. Handoff suspends the old session slice and resumes the same round by locator. Workflow tools (`check.py`, `extract-reply.py`, `bytecheck.py`) are unchanged.
 
+## History views
+
+- `weval friction --workflow <hunting|orchestrate>` — recurring documented friction across measured history, grouping affected units once per cause and showing distinct parent runs affected plus representative IDs (e.g. blocked after selection, sync failure, marker restoration, lost delivery).
+- `weval compare --workflow <hunting|orchestrate> --boundary <ISO time> [--purpose <purpose>] [--expectation "text"] [--counter-metric <metric.path>]` — pooled before/after counts over comparable closed parent units split at a named boundary, with definitions, coverage, optional counter-measure and an explicit no-significance/no-causal-claim note. It does not declare winners.
+
+## Operations
+
+Turn-on/off and full reversion instructions: `docs/operations.md`.
+
 ## Tests
 
 ```sh
@@ -67,4 +77,4 @@ cd ~/Documents/workflow-evals
 python3 -m unittest discover -s tests -v
 ```
 
-Includes task-1 opencode seam tests, foundation lifecycle/idempotency/continuation/corrupt-store tests, and the hunting and orchestrate adapter slice tests (outcomes, profile/receipt validation, saved-file/capture/repaired/refinement cases, timed continuation/handoff, read-only execution capture). Python standard library only (3.9+), SQLite.
+Includes task-1 opencode seam tests, foundation lifecycle/idempotency/continuation/corrupt-store tests, hunting and orchestrate adapter slice tests (outcomes, profile/receipt validation, saved-file/capture/repaired/refinement cases, timed continuation/handoff, read-only execution capture), and history-view tests (friction, comparable before/after compare). Python standard library only (3.9+), SQLite.

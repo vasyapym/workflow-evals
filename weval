@@ -2414,6 +2414,299 @@ def cmd_orchestrate(args: argparse.Namespace) -> dict:
     return handlers[args.orchestrate_cmd](args)
 
 
+# ---------- history projections: friction and before/after summary ----------
+
+FRICTION_LABELS = {
+    "blocked_after_selection": "blocked after selection",
+    "failed_after_selection": "failed after selection",
+    "submission_uncertain": "submission uncertain",
+    "confirmed_unrecorded": "confirmed send not durably recorded",
+    "sync_failed": "sync failed",
+    "selection_unresolved": "selection unresolved",
+    "unknown_execution": "unknown execution",
+    "marker_restore": "marker restoration",
+    "collapse_restore": "collapse restoration",
+    "truncation_replace": "truncation replacement",
+    "acquisition_retry": "acquisition retry",
+    "other_recovery": "other recovery",
+    "lost_delivery": "lost delivery",
+}
+
+
+def load_closed_receipts(con: sqlite3.Connection, workflow: str | None = None) -> list[dict]:
+    params: list[object] = []
+    where = "c.kind = 'close'"
+    if workflow:
+        where += " AND c.workflow = ?"
+        params.append(workflow)
+    rows = con.execute(
+        f"SELECT c.unit_id, c.payload, c.seq FROM events c WHERE {where} "
+        "AND c.seq = (SELECT MAX(seq) FROM events x WHERE x.unit_id = c.unit_id AND x.kind = 'close') "
+        "ORDER BY c.seq DESC",
+        params,
+    ).fetchall()
+    items = []
+    for row in rows:
+        receipt = json.loads(row["payload"]).get("receipt", {})
+        if receipt:
+            receipt = dict(receipt)
+            receipt["_seq"] = row["seq"]
+            items.append(receipt)
+    return items
+
+
+def compute_friction(receipts: list[dict], workflow: str) -> dict:
+    if workflow == "hunting":
+        unit_kind = "target_cycle"
+        parent_kind = "run"
+    elif workflow == "orchestrate":
+        unit_kind = "delivery"
+        parent_kind = "round"
+    else:
+        raise WevalError(f"unknown workflow: {workflow}")
+    units_by_cause: dict[str, set[str]] = {}
+    parents_by_cause: dict[str, set[str]] = {}
+    population_units = 0
+    population_parents: set[str] = set()
+
+    def add(cause: str, unit_id: str, parent_id: str | None) -> None:
+        units_by_cause.setdefault(cause, set()).add(unit_id)
+        if parent_id:
+            parents_by_cause.setdefault(cause, set()).add(parent_id)
+
+    for receipt in receipts:
+        if receipt.get("workflow") != workflow or receipt.get("kind") != unit_kind:
+            continue
+        population_units += 1
+        parent_id = receipt.get("parent_id")
+        if parent_id:
+            population_parents.add(parent_id)
+        unit_id = receipt["unit_id"]
+        facts = receipt.get("facts", {})
+        if workflow == "hunting":
+            selection = facts.get("selection")
+            execution = facts.get("execution")
+            record = facts.get("record")
+            sync = facts.get("sync")
+            basis = facts.get("confirmation_basis")
+            if selection == "unresolved":
+                add("selection_unresolved", unit_id, parent_id)
+            if execution == "blocked":
+                add("blocked_after_selection", unit_id, parent_id)
+            elif execution == "failed":
+                add("failed_after_selection", unit_id, parent_id)
+            elif execution == "submission_uncertain":
+                add("submission_uncertain", unit_id, parent_id)
+            elif execution == "unknown":
+                add("unknown_execution", unit_id, parent_id)
+            if (
+                execution == "submitted_confirmed"
+                and basis in ("observed_submission_confirmation", "subsequently_corroborated")
+                and record != "linked"
+            ):
+                add("confirmed_unrecorded", unit_id, parent_id)
+            if sync == "failed":
+                add("sync_failed", unit_id, parent_id)
+        else:
+            for observation in receipt.get("observations", []):
+                recovery = observation.get("recovery")
+                if recovery and recovery not in ("none", "unknown"):
+                    cause = recovery if recovery in FRICTION_LABELS else "other_recovery"
+                    add(cause, unit_id, parent_id)
+            if receipt.get("acquisition_outcome") == "lost":
+                add("lost_delivery", unit_id, parent_id)
+
+    causes = []
+    for cause, units in units_by_cause.items():
+        causes.append({
+            "cause": cause,
+            "label": FRICTION_LABELS.get(cause, cause),
+            "affected_units": len(units),
+            "population_units": population_units,
+            "distinct_parents": len(parents_by_cause.get(cause, set())),
+            "population_parents": len(population_parents),
+            "unit_ids": sorted(units)[:5],
+            "unit_kind": unit_kind,
+            "parent_kind": parent_kind,
+        })
+    causes.sort(key=lambda c: (-c["affected_units"], c["cause"]))
+    return {
+        "enabled": True,
+        "workflow": workflow,
+        "population": {"units": population_units, "parents": len(population_parents), "unit_kind": unit_kind, "parent_kind": parent_kind},
+        "causes": causes,
+    }
+
+
+def get_metric(data: dict, path: str) -> object:
+    cur: object = data
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            raise WevalError(f"unknown metric: {path}")
+        cur = cur[part]
+    return cur
+
+
+def summarize_period(receipts: list[dict], workflow: str) -> dict:
+    if workflow == "hunting":
+        roots = [r for r in receipts if r.get("workflow") == "hunting" and r.get("kind") == "run"]
+    elif workflow == "orchestrate":
+        roots = [r for r in receipts if r.get("workflow") == "orchestrate" and r.get("kind") == "round"]
+    else:
+        raise WevalError(f"unknown workflow: {workflow}")
+    dated = sorted(r.get("closed_at") for r in roots if r.get("closed_at"))
+    available = [r for r in roots if (r.get("effort") or {}).get("coverage") != "unavailable"]
+    business_tools = sum(int((r.get("effort") or {}).get("business_tools") or 0) for r in available)
+    measurement_calls = sum(int((r.get("effort") or {}).get("measurement_calls") or 0) for r in available)
+    active_ms = sum(int((r.get("effort") or {}).get("agent_active_ms") or 0) for r in available)
+    elapsed_ms = sum(int((r.get("effort") or {}).get("elapsed_ms") or 0) for r in available)
+    base = {
+        "sample_size": len(roots),
+        "date_range": {"oldest_closed_at": dated[0] if dated else None, "newest_closed_at": dated[-1] if dated else None},
+        "effort": {
+            "available": len(available),
+            "unavailable": len(roots) - len(available),
+            "business_tools": business_tools,
+            "measurement_calls": measurement_calls,
+            "agent_active_ms": active_ms,
+            "agent_active_s": round(active_ms / 1000.0, 3),
+            "elapsed_ms": elapsed_ms,
+            "elapsed_s": round(elapsed_ms / 1000.0, 3),
+        },
+    }
+    if workflow == "hunting":
+        selection: dict[str, int] = {k: 0 for k in SELECTIONS}
+        execution: dict[str, int] = {k: 0 for k in EXECUTIONS}
+        record: dict[str, int] = {k: 0 for k in RECORD_STATUSES}
+        sync: dict[str, int] = {k: 0 for k in SYNC_STATUSES}
+        totals = {"targets_started": 0, "targets_terminal": 0, "confirmed_new_sends": 0, "assertion_only_sends": 0,
+                  "confirmed_unrecorded": 0, "uncertain_submissions": 0, "proceed_cycles": 0}
+        for r in roots:
+            m = r.get("measures", {})
+            for key in totals:
+                totals[key] += int(m.get(key) or 0)
+            for target, source in ((selection, m.get("selection", {})), (execution, m.get("execution", {})),
+                                   (record, m.get("record", {})), (sync, m.get("sync", {}))):
+                for k, v in source.items():
+                    target[k] = target.get(k, 0) + int(v)
+        confirmed = totals["confirmed_new_sends"]
+        started = totals["targets_started"]
+        proceed = totals["proceed_cycles"]
+        out = dict(base)
+        out.update(totals)
+        out.update({
+            "selection": selection,
+            "execution": execution,
+            "record": record,
+            "sync": sync,
+            "execution_rate": round(confirmed / proceed, 4) if proceed else None,
+            "operational_yield": round(confirmed / started, 4) if started else None,
+            "business_tools_per_confirmed_send": round(business_tools / confirmed, 2) if (confirmed and available) else None,
+            "agent_active_s_per_confirmed_send": round((active_ms / 1000.0) / confirmed, 2) if (confirmed and available) else None,
+        })
+        return out
+    # orchestrate
+    totals = {"handed_over": 0, "usable": 0, "resolved": 0, "clean": 0, "recovered": 0, "partial": 0,
+              "lost": 0, "unresolved": 0, "withdrawn": 0, "open_deliveries": 0, "contributing_deliveries": 0}
+    by_outcome = {k: 0 for k in ("clean", "recovered", "partial", "lost", "unresolved", "withdrawn")}
+    dispositions: dict[str, int] = {}
+    recovery_causes: dict[str, int] = {}
+    for r in roots:
+        m = r.get("measures", {})
+        for key in totals:
+            totals[key] += int(m.get(key) or 0)
+        for k, v in m.get("by_outcome", {}).items():
+            by_outcome[k] = by_outcome.get(k, 0) + int(v)
+        for k, v in m.get("dispositions", {}).items():
+            dispositions[k] = dispositions.get(k, 0) + int(v)
+        for k, v in m.get("recovery_causes", {}).items():
+            recovery_causes[k] = recovery_causes.get(k, 0) + int(v)
+    usable = totals["usable"]
+    handed = totals["handed_over"]
+    resolved = totals["resolved"]
+    contributing = totals["contributing_deliveries"]
+    out = dict(base)
+    out.update(totals)
+    out.update({
+        "by_outcome": by_outcome,
+        "dispositions": dispositions,
+        "recovery_causes": recovery_causes,
+        "usable_rate_of_handed_over": round(usable / handed, 4) if handed else None,
+        "clean_first_pass_rate": round(totals["clean"] / handed, 4) if handed else None,
+        "usable_rate_of_resolved": round(usable / resolved, 4) if resolved else None,
+        "business_tools_per_contributing_delivery": round(business_tools / contributing, 2) if (contributing and available) else None,
+        "agent_active_s_per_contributing_delivery": round((active_ms / 1000.0) / contributing, 2) if (contributing and available) else None,
+    })
+    return out
+
+
+def cmd_friction(args: argparse.Namespace) -> dict:
+    con = open_read_store_required()
+    try:
+        receipts = load_closed_receipts(con, args.workflow)
+        return compute_friction(receipts, args.workflow)
+    finally:
+        con.close()
+
+
+def cmd_compare(args: argparse.Namespace) -> dict:
+    boundary_ms = iso_to_ms(args.boundary)
+    if boundary_ms is None:
+        raise WevalError("--boundary must be an ISO-8601 timestamp or date")
+    con = open_read_store_required()
+    try:
+        receipts = load_closed_receipts(con, args.workflow)
+    finally:
+        con.close()
+    if args.purpose:
+        receipts = [r for r in receipts if r.get("purpose") == args.purpose]
+    before = []
+    after = []
+    for receipt in receipts:
+        closed_ms = iso_to_ms(receipt.get("closed_at"))
+        if closed_ms is None:
+            continue
+        if closed_ms < boundary_ms:
+            before.append(receipt)
+        else:
+            after.append(receipt)
+    before_summary = summarize_period(before, args.workflow)
+    after_summary = summarize_period(after, args.workflow)
+    counter = None
+    if args.counter_metric:
+        counter = {
+            "metric": args.counter_metric,
+            "before": get_metric(before_summary, args.counter_metric),
+            "after": get_metric(after_summary, args.counter_metric),
+        }
+    definitions = (
+        {
+            "execution_rate": "confirmed_new_sends / proceed_cycles (pooled)",
+            "operational_yield": "confirmed_new_sends / targets_started (pooled)",
+            "business_tools_per_confirmed_send": "sum business_tools / confirmed_new_sends over effort-covered runs",
+        }
+        if args.workflow == "hunting"
+        else {
+            "usable_rate_of_handed_over": "usable / handed_over (pooled)",
+            "clean_first_pass_rate": "clean / handed_over (pooled)",
+            "usable_rate_of_resolved": "usable / (usable + partial + lost) (pooled)",
+            "business_tools_per_contributing_delivery": "sum business_tools / contributing_deliveries over effort-covered rounds",
+        }
+    )
+    return {
+        "enabled": True,
+        "workflow": args.workflow,
+        "purpose": args.purpose,
+        "boundary": args.boundary,
+        "expectation": args.expectation,
+        "before": before_summary,
+        "after": after_summary,
+        "countermeasure": counter,
+        "definitions": definitions,
+        "note": "Descriptive counts over comparable closed units; no significance or causal claim; inspect coverage and trade-offs.",
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="weval", description="workflow work receipts companion")
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
@@ -2587,6 +2880,16 @@ def build_parser() -> argparse.ArgumentParser:
     oc.add_argument("--key", default=None)
     oc.add_argument("--opencode-db", default=None)
 
+    fr = sub.add_parser("friction", help="show recurring documented friction across measured history")
+    fr.add_argument("--workflow", required=True, choices=("hunting", "orchestrate"))
+
+    cmp = sub.add_parser("compare", help="compare comparable closed units before/after a named boundary")
+    cmp.add_argument("--workflow", required=True, choices=("hunting", "orchestrate"))
+    cmp.add_argument("--boundary", required=True)
+    cmp.add_argument("--purpose", default=None)
+    cmp.add_argument("--expectation", default=None)
+    cmp.add_argument("--counter-metric", default=None)
+
     return p
 
 
@@ -2606,6 +2909,8 @@ HANDLERS = {
     "open-items": cmd_open_items,
     "hunting": cmd_hunting,
     "orchestrate": cmd_orchestrate,
+    "friction": cmd_friction,
+    "compare": cmd_compare,
 }
 
 
@@ -2689,6 +2994,37 @@ def render_human(command: str, result: dict, args: argparse.Namespace | None = N
         return render_hunting(result, args)
     if command == "orchestrate":
         return render_orchestrate(result, args)
+    if command == "friction":
+        if not result["causes"]:
+            return f"{result['workflow']}: no documented friction in measured history"
+        lines = []
+        for c in result["causes"]:
+            lines.append(
+                f"{c['label']}: {c['affected_units']}/{c['population_units']} {c['unit_kind']} across "
+                f"{c['distinct_parents']}/{c['population_parents']} {c['parent_kind']}s · {', '.join(c['unit_ids'])}"
+            )
+        return "\n".join(lines)
+    if command == "compare":
+        def side(name: str, data: dict) -> str:
+            if result["workflow"] == "hunting":
+                return (
+                    f"{name} (n={data['sample_size']}): confirmed={data['confirmed_new_sends']} · "
+                    f"yield={data['operational_yield']} · execution={data['execution_rate']} · "
+                    f"tools/send={data['business_tools_per_confirmed_send']} · effort {data['effort']['available']}/{data['sample_size']}"
+                )
+            return (
+                f"{name} (n={data['sample_size']}): usable={data['usable']}/{data['handed_over']} · "
+                f"clean={data['by_outcome']['clean']} recovered={data['by_outcome']['recovered']} · "
+                f"contributing={data['contributing_deliveries']} · effort {data['effort']['available']}/{data['sample_size']}"
+            )
+        lines = [f"{result['workflow']} vs boundary {result['boundary']}", side("before", result["before"]), side("after", result["after"])]
+        if result.get("countermeasure"):
+            c = result["countermeasure"]
+            lines.append(f"countermeasure {c['metric']}: {c['before']} -> {c['after']}")
+        if result.get("expectation"):
+            lines.append(f"expectation: {result['expectation']}")
+        lines.append(result["note"])
+        return "\n".join(lines)
     if command == "status":
         lines = [
             f"config: {result['config']}",
