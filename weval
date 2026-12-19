@@ -8,6 +8,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import uuid
@@ -225,10 +226,21 @@ def transaction(con: sqlite3.Connection):
         con.commit()
 
 
-def locator_key(value: str) -> str:
+def canonicalize_locator(value: str) -> str:
     if not value:
         raise WevalError("locator must not be empty")
-    return "loc_" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+    path_like = value.startswith(("~", "/", ".")) or ("/" in value)
+    if path_like:
+        try:
+            return str(Path(value).expanduser().resolve(strict=False))
+        except OSError:
+            return str(Path(value).expanduser())
+    return value
+
+
+def locator_key(value: str) -> str:
+    canonical_value = canonicalize_locator(value)
+    return "loc_" + hashlib.sha256(canonical_value.encode("utf-8")).hexdigest()[:24]
 
 
 def find_live_binding(con: sqlite3.Connection, workflow: str, loc: str) -> dict | None:
@@ -266,6 +278,70 @@ def resolve_activation(workflow: str, on: bool, off: bool, loc: str | None) -> t
     if cfg["workflows"].get(workflow, False):
         return True, "workflow_default"
     return False, "default_off"
+
+
+def stop_live_continuation_on_off(workflow: str, loc: str | None, reason: str) -> str | None:
+    if reason != "explicit_off" or not loc:
+        return None
+    con_ro = open_store_ro_if_exists()
+    if con_ro is None:
+        return None
+    try:
+        try:
+            live = find_live_binding(con_ro, workflow, loc)
+        except sqlite3.Error as exc:
+            raise WevalError(f"store unavailable: {exc}")
+    finally:
+        con_ro.close()
+    if not live:
+        return None
+    con = open_store()
+    try:
+        with transaction(con):
+            live2 = find_live_binding(con, workflow, loc)
+            if not live2:
+                return None
+            unit_id = live2["unit_id"]
+            stop_args = argparse.Namespace(outcome=None, facts=None, key=None, opencode_db=None)
+            close_unit(
+                con,
+                unit_id,
+                stop_args,
+                stopped=True,
+                effort_override=make_effort_unavailable("stopped by explicit off"),
+                key_override=f"off-stop:{unit_id}",
+            )
+            return unit_id
+    finally:
+        con.close()
+
+
+def ensure_parent_open(con: sqlite3.Connection, unit: dict) -> None:
+    parent_id = unit.get("parent_id")
+    if not parent_id:
+        return
+    parent = project_unit(con, parent_id)
+    if parent and parent["status"] in ("closed", "abandoned"):
+        raise WevalError(f"parent {parent['kind']} already closed: {parent_id}")
+
+
+def pending_deliveries(con: sqlite3.Connection, round_id: str) -> list[dict]:
+    out = []
+    for child in children_of(con, round_id):
+        if child.get("kind") != "delivery" or child["status"] not in ("open", "suspended"):
+            continue
+        out.append(
+            {
+                "delivery_id": child["unit_id"],
+                "status": child["status"],
+                "purpose": child.get("purpose"),
+                "role": child.get("role"),
+                "model": child.get("model"),
+                "channel": child.get("channel"),
+                "brief_name": child.get("brief_name"),
+            }
+        )
+    return out
 
 
 def event_by_key(con: sqlite3.Connection, key: str) -> sqlite3.Row | None:
@@ -370,6 +446,11 @@ def project_unit(con: sqlite3.Connection, unit_id: str) -> dict | None:
         "open_marker": op.get("open_marker"),
         "open_anchor": op.get("open_anchor"),
         "reference_key": op.get("reference_key"),
+        "brief_key": op.get("brief_key"),
+        "brief_name": op.get("brief_name"),
+        "role": op.get("role"),
+        "model": op.get("model"),
+        "channel": op.get("channel"),
         "profile_snapshot": op.get("profile_snapshot"),
         "gates": op.get("gates"),
         "locator_key": op.get("locator_key"),
@@ -514,25 +595,102 @@ def latest_invocation_anchor(con: sqlite3.Connection, unit_id: str, session_id: 
         (unit_id,),
     ).fetchall()
     for row in rows:
-        if row["kind"] == "suspend":
-            return None
+        kind = row["kind"]
         payload = json.loads(row["payload"])
-        if row["kind"] in ("open", "attach", "resume"):
+        if kind == "suspend":
+            return None
+        if kind == "attach":
+            # Same-invocation re-entry does not replace the invocation's first boundary.
+            continue
+        if kind in ("open", "resume"):
             if payload.get("session_id") != session_id:
                 return None
             return payload.get("open_anchor")
     return None
 
 
-def aggregate_effort(con: sqlite3.Connection, unit_id: str, current_fact: dict | None = None) -> dict:
+def latest_start_session(con: sqlite3.Connection, unit_id: str) -> str | None:
+    rows = con.execute(
+        "SELECT kind, payload FROM events WHERE unit_id = ? "
+        "AND kind IN ('open','attach','resume','suspend') ORDER BY seq DESC",
+        (unit_id,),
+    ).fetchall()
+    for row in rows:
+        kind = row["kind"]
+        payload = json.loads(row["payload"])
+        if kind == "suspend":
+            return None
+        if kind in ("open", "resume", "attach"):
+            return payload.get("session_id")
+    return None
+
+
+def invocation_slice_counts(
+    con: sqlite3.Connection, unit_id: str, current_expected: bool = False
+) -> tuple[int, int, int]:
+    rows = con.execute(
+        "SELECT kind, payload FROM events WHERE unit_id = ? "
+        "AND kind IN ('open','attach','resume','suspend') ORDER BY seq",
+        (unit_id,),
+    ).fetchall()
+    active = False
+    seen_root = False
+    expected = 0
+    captured = 0
+    missing = 0
+    for row in rows:
+        kind = row["kind"]
+        payload = json.loads(row["payload"])
+        if kind == "open":
+            if not seen_root:
+                seen_root = True
+                active = True
+        elif kind == "attach":
+            if not active:
+                active = True
+        elif kind == "resume":
+            active = True
+        elif kind == "suspend":
+            if active:
+                expected += 1
+                if payload.get("slice_captured"):
+                    captured += 1
+                else:
+                    missing += 1
+            active = False
+    if current_expected and active:
+        expected += 1
+    return expected, captured, missing
+
+
+def aggregate_effort(
+    con: sqlite3.Connection,
+    unit_id: str,
+    current_fact: dict | None = None,
+    current_expected: bool = False,
+) -> dict:
     rows = con.execute(
         "SELECT summary FROM execution_facts WHERE unit_id = ? ORDER BY id", (unit_id,)
     ).fetchall()
     reports = [json.loads(r["summary"]) for r in rows]
     if current_fact:
         reports = [current_fact["summary"]] + reports
+    expected_events, _captured_events, _missing_events = invocation_slice_counts(
+        con, unit_id, current_expected=current_expected
+    )
+    captured = len(reports)
+    expected = max(expected_events, captured)
+    missing = max(0, expected - captured)
     if not reports:
-        return make_effort_unavailable("no execution slice captured")
+        out = make_effort_unavailable("no execution slice captured")
+        out.update(
+            {
+                "captured_slices": 0,
+                "expected_slices": expected,
+                "missing_slices": missing,
+            }
+        )
+        return out
     status_totals: dict[str, int] = {}
     for report in reports:
         for name, count in report.get("business_tool_statuses", {}).items():
@@ -543,9 +701,12 @@ def aggregate_effort(con: sqlite3.Connection, unit_id: str, current_fact: dict |
     any_partial = any(r["coverage"]["intervals"] != "exact_scoped" for r in reports)
     anchors_ok = all(r["coverage"]["anchors"] == "exact_scoped" for r in reports)
     return {
-        "coverage": "partial" if (provisional or any_partial) else "exact_scoped",
+        "coverage": "partial" if (provisional or any_partial or missing) else "exact_scoped",
         "anchors": "exact_scoped" if anchors_ok else "partial",
         "provisional": provisional,
+        "captured_slices": captured,
+        "expected_slices": expected,
+        "missing_slices": missing,
         "elapsed_ms": elapsed_ms,
         "elapsed_s": round(elapsed_ms / 1000.0, 3),
         "agent_active_ms": active_ms,
@@ -711,12 +872,21 @@ def cmd_open(args: argparse.Namespace) -> dict:
     loc = locator_key(args.locator)
     enabled, reason = resolve_activation(workflow, args.on, args.off, loc)
     if not enabled:
-        return {"enabled": False, "workflow": workflow, "action": "disabled", "reason": reason}
+        stopped = stop_live_continuation_on_off(workflow, loc, reason)
+        out = {"enabled": False, "workflow": workflow, "action": "disabled", "reason": reason}
+        if stopped:
+            out["previous_continuation_stopped"] = stopped
+        return out
     observed_at = now_iso()
     con = open_store()
     try:
         with transaction(con):
             live = find_live_binding(con, workflow, loc)
+            if reason == "live_continuation" and not live:
+                if load_config()["workflows"].get(workflow, False):
+                    reason = "workflow_default"
+                else:
+                    return {"enabled": False, "workflow": workflow, "action": "disabled", "reason": "default_off"}
             if live:
                 unit = project_unit(con, live["unit_id"])
                 event_key = args.key or f"resume:{unit['unit_id']}:{args.session}"
@@ -920,6 +1090,7 @@ def close_unit(
                 return {"enabled": True, "action": "duplicate_close_noop", "unit_id": unit_id, "receipt": existing}
             raise WevalError(f"unit already closed with different facts: {unit_id}")
         raise WevalError(f"unit already closed: {unit_id}")
+    ensure_parent_open(con, unit)
     observed_at = now_iso()
     key = key_override or getattr(args, "key", None) or uuid.uuid4().hex
     children = children_of(con, unit_id)
@@ -1223,7 +1394,11 @@ def normalize_record_artifact(raw: str) -> str | None:
 
 
 def verify_record_artifact(raw: str, root: Path) -> tuple[bool, str | None]:
-    relative = normalize_record_artifact(raw)
+    value = raw.strip()
+    if value.startswith("artifact:"):
+        value = value[len("artifact:"):]
+    path_part, _, fragment = value.partition("#")
+    relative = normalize_record_artifact(path_part)
     if not relative:
         return False, None
     artifact = root / relative
@@ -1233,13 +1408,26 @@ def verify_record_artifact(raw: str, root: Path) -> tuple[bool, str | None]:
     pointer = f"artifact:{relative}"
     try:
         lines = ledger.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False, relative
     for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped.startswith("Format:") or stripped.startswith("NOTE"):
             continue
-        if pointer in line:
+        cells = [cell.strip() for cell in stripped.split("|")]
+        if not cells or cells[0] == "NOTE" or len(cells) < 14:
+            continue
+        letter_ok = cells[5] == pointer + "#letter"
+        outcome_ok = cells[13] == pointer + "#details" or cells[13].endswith("; " + pointer + "#details")
+        if fragment == "letter":
+            matched = letter_ok
+        elif fragment == "details":
+            matched = outcome_ok
+        elif fragment == "":
+            matched = letter_ok or outcome_ok
+        else:
+            matched = False
+        if matched:
             return True, relative
     return False, relative
 
@@ -1249,6 +1437,8 @@ def hunting_measures(children: list[dict]) -> dict:
     execution: dict[str, int] = {}
     record: dict[str, int] = {}
     sync: dict[str, int] = {}
+    purposes: dict[str, int] = {}
+    by_purpose: dict[str, dict] = {}
     started = 0
     closed = 0
     unresolved = 0
@@ -1256,35 +1446,69 @@ def hunting_measures(children: list[dict]) -> dict:
     assertion_only = 0
     confirmed_unrecorded = 0
     uncertain = 0
+    confirmed_record_replays = 0
+    application_started = 0
+    application_proceed = 0
+    all_proceed = 0
+    seen_record_refs: set[str] = set()
+
+    def bump(bucket: dict[str, int], key: str) -> None:
+        bucket[key] = bucket.get(key, 0) + 1
+
     for child in children:
         if child.get("kind") != "target_cycle":
             continue
         started += 1
+        purpose = str(child.get("purpose") or "unknown")
+        bump(purposes, purpose)
+        stats = by_purpose.setdefault(
+            purpose,
+            {"started": 0, "terminal": 0, "unresolved": 0, "confirmed_new_sends": 0, "record_replays": 0},
+        )
+        stats["started"] += 1
+        if purpose == "apply":
+            application_started += 1
         receipt = child.get("receipt")
         if not receipt:
             unresolved += 1
+            stats["unresolved"] += 1
             continue
         closed += 1
+        stats["terminal"] += 1
         facts = receipt.get("facts", {})
-
-        def bump(bucket: dict[str, int], key: str) -> None:
-            bucket[key] = bucket.get(key, 0) + 1
-
+        fpurpose = str(facts.get("purpose") or purpose)
         bump(selection, str(facts.get("selection", "unknown")))
         bump(execution, str(facts.get("execution", "unknown")))
         bump(record, str(facts.get("record", "unknown")))
         bump(sync, str(facts.get("sync", "unknown")))
-        if facts.get("execution") == "submitted_confirmed":
-            basis = facts.get("confirmation_basis")
+        sel = facts.get("selection")
+        exec_ = facts.get("execution")
+        rec = facts.get("record")
+        basis = facts.get("confirmation_basis")
+        if sel == "proceed":
+            all_proceed += 1
+        if fpurpose == "apply" and sel == "proceed":
+            application_proceed += 1
+        if exec_ == "submitted_confirmed":
             if basis in ("observed_submission_confirmation", "subsequently_corroborated"):
-                confirmed += 1
-                if facts.get("record") != "linked":
-                    confirmed_unrecorded += 1
+                if fpurpose == "apply" and sel == "proceed":
+                    ref = facts.get("record_ref")
+                    if ref and rec == "linked" and ref in seen_record_refs:
+                        confirmed_record_replays += 1
+                        stats["record_replays"] += 1
+                    else:
+                        if ref and rec == "linked":
+                            seen_record_refs.add(ref)
+                        confirmed += 1
+                        stats["confirmed_new_sends"] += 1
+                        if rec != "linked":
+                            confirmed_unrecorded += 1
+                else:
+                    assertion_only += 1
             else:
                 assertion_only += 1
-        if facts.get("execution") == "submission_uncertain":
+        if exec_ == "submission_uncertain":
             uncertain += 1
-    proceed = selection.get("proceed", 0)
     return {
         "targets_started": started,
         "targets_terminal": closed,
@@ -1293,13 +1517,19 @@ def hunting_measures(children: list[dict]) -> dict:
         "execution": execution,
         "record": record,
         "sync": sync,
+        "purposes": purposes,
+        "by_purpose": by_purpose,
         "confirmed_new_sends": confirmed,
+        "confirmed_record_replays": confirmed_record_replays,
         "assertion_only_sends": assertion_only,
         "confirmed_unrecorded": confirmed_unrecorded,
         "uncertain_submissions": uncertain,
-        "proceed_cycles": proceed,
-        "execution_rate": round(confirmed / proceed, 4) if proceed else None,
-        "operational_yield": round(confirmed / started, 4) if started else None,
+        "proceed_cycles": application_proceed,
+        "application_proceed_cycles": application_proceed,
+        "application_targets_started": application_started,
+        "all_proceed_cycles": all_proceed,
+        "execution_rate": round(confirmed / application_proceed, 4) if application_proceed else None,
+        "operational_yield": round(confirmed / application_started, 4) if application_started else None,
     }
 
 
@@ -1308,22 +1538,60 @@ def cmd_hunting_open(args: argparse.Namespace) -> dict:
     activation_loc = loc if args.locator else None
     enabled, reason = resolve_activation("hunting", args.on, args.off, activation_loc)
     if not enabled:
-        return {"enabled": False, "workflow": "hunting", "action": "disabled", "reason": reason}
+        stopped = stop_live_continuation_on_off("hunting", activation_loc, reason)
+        out = {"enabled": False, "workflow": "hunting", "action": "disabled", "reason": reason}
+        if stopped:
+            out["previous_continuation_stopped"] = stopped
+        return out
+    if args.locator:
+        canonical_locator = canonicalize_locator(args.locator)
+        if (canonical_locator.startswith(("/", "~", ".")) or "/" in canonical_locator) and not Path(canonical_locator).exists():
+            raise WevalError(f"batch file locator does not exist: {args.locator}")
     observed_at = now_iso()
     open_anchor = find_self_anchor(args.session, "weval hunting open", args)
     con = open_store()
     try:
         with transaction(con):
             live = find_live_binding(con, "hunting", loc) if args.locator else None
+            if reason == "live_continuation" and not live:
+                if load_config()["workflows"].get("hunting", False):
+                    reason = "workflow_default"
+                else:
+                    return {"enabled": False, "workflow": "hunting", "action": "disabled", "reason": "default_off"}
             if live:
                 unit = project_unit(con, live["unit_id"])
-                event_key = args.key or "resume:" + uuid.uuid4().hex
+                action = "resumed" if unit["status"] == "suspended" else "attached"
+                prior_slice_missing = False
+                base_key = args.key
+                if unit["status"] == "suspended":
+                    kind = "resume"
+                else:
+                    current_session = latest_start_session(con, unit["unit_id"])
+                    if current_session and current_session != args.session:
+                        prior_slice_missing = True
+                        action = "resumed"
+                        insert_event(
+                            con,
+                            unit_id=unit["unit_id"],
+                            parent_id=unit["parent_id"],
+                            workflow="hunting",
+                            kind="suspend",
+                            occurred_at=None,
+                            observed_at=observed_at,
+                            source="weval",
+                            operation_key=(base_key + ":gap") if base_key else "gap:" + uuid.uuid4().hex,
+                            payload={"reason": "unsuspended session change", "session_id": current_session, "slice_captured": False},
+                        )
+                        kind = "resume"
+                    else:
+                        kind = "attach"
+                event_key = base_key or "resume:" + uuid.uuid4().hex
                 _, created = insert_event(
                     con,
                     unit_id=unit["unit_id"],
                     parent_id=unit["parent_id"],
                     workflow="hunting",
-                    kind="resume" if unit["status"] == "suspended" else "attach",
+                    kind=kind,
                     occurred_at=None,
                     observed_at=observed_at,
                     source="weval",
@@ -1338,7 +1606,7 @@ def cmd_hunting_open(args: argparse.Namespace) -> dict:
                 return {
                     "enabled": True,
                     "workflow": "hunting",
-                    "action": "resumed" if unit["status"] == "suspended" else "attached",
+                    "action": action,
                     "run_id": unit["unit_id"],
                     "unit_id": unit["unit_id"],
                     "purpose": attached["purpose"],
@@ -1346,6 +1614,7 @@ def cmd_hunting_open(args: argparse.Namespace) -> dict:
                     "reason": reason,
                     "wrote": created,
                     "anchor_captured": bool(open_anchor),
+                    "prior_slice_missing": prior_slice_missing or None,
                 }
             payload = {
                 "unit_kind": "run",
@@ -1437,19 +1706,47 @@ def cmd_hunting_target(args: argparse.Namespace) -> dict:
                     if (
                         child.get("kind") == "target_cycle"
                         and child.get("reference_key") == reference_key
+                        and child.get("purpose") == purpose
                         and child["status"] in ("open", "suspended")
                     ):
                         open_anchor = find_self_anchor(args.session, "weval hunting target", args)
+                        action = "resumed" if child["status"] == "suspended" else "attached"
+                        base_key = args.key
+                        if child["status"] == "suspended":
+                            kind = "resume"
+                        else:
+                            current_session = latest_start_session(con, child["unit_id"])
+                            if current_session and current_session != args.session:
+                                action = "resumed"
+                                insert_event(
+                                    con,
+                                    unit_id=child["unit_id"],
+                                    parent_id=args.run,
+                                    workflow="hunting",
+                                    kind="suspend",
+                                    occurred_at=None,
+                                    observed_at=observed_at,
+                                    source="weval",
+                                    operation_key=(base_key + ":gap") if base_key else "target-gap:" + uuid.uuid4().hex,
+                                    payload={
+                                        "reason": "resumed unfinished target without captured prior slice",
+                                        "session_id": current_session,
+                                        "slice_captured": False,
+                                    },
+                                )
+                                kind = "resume"
+                            else:
+                                kind = "attach"
                         _, created = insert_event(
                             con,
                             unit_id=child["unit_id"],
                             parent_id=args.run,
                             workflow="hunting",
-                            kind="resume" if child["status"] == "suspended" else "attach",
+                            kind=kind,
                             occurred_at=None,
                             observed_at=observed_at,
                             source="weval",
-                            operation_key=args.key or "target-resume:" + uuid.uuid4().hex,
+                            operation_key=base_key or "target-resume:" + uuid.uuid4().hex,
                             payload={
                                 "session_id": args.session,
                                 "open_anchor": open_anchor,
@@ -1458,13 +1755,14 @@ def cmd_hunting_target(args: argparse.Namespace) -> dict:
                         attached = project_unit(con, child["unit_id"])
                         return {
                             "enabled": True,
-                            "action": "resumed" if child["status"] == "suspended" else "attached",
+                            "action": action,
                             "cycle_id": child["unit_id"],
                             "unit_id": child["unit_id"],
                             "run_id": args.run,
                             "purpose": attached["purpose"],
                             "status": attached["status"],
                             "wrote": created,
+                            "anchor_captured": bool(open_anchor),
                         }
             open_anchor = find_self_anchor(args.session, "weval hunting target", args)
             payload = {
@@ -1527,6 +1825,8 @@ def cmd_hunting_target(args: argparse.Namespace) -> dict:
 def cmd_hunting_result(args: argparse.Namespace) -> dict:
     if args.execution == "submitted_confirmed" and args.confirmation_basis in (None, "not_applicable"):
         raise WevalError("--confirmation-basis is required for submitted_confirmed")
+    if args.execution in ("submitted_confirmed", "submission_uncertain") and args.selection != "proceed":
+        raise WevalError("a new submission result requires --selection proceed")
     basis = args.confirmation_basis or "not_applicable"
     record_ref = None
     if args.record_artifact:
@@ -1534,6 +1834,8 @@ def cmd_hunting_result(args: argparse.Namespace) -> dict:
         record_status = "linked" if verified else "missing"
         if relative:
             record_ref = "rec_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
+    elif args.record_status == "linked":
+        raise WevalError("--record-status linked requires a verified --record-artifact")
     elif args.record_status:
         record_status = args.record_status
     else:
@@ -1547,8 +1849,12 @@ def cmd_hunting_result(args: argparse.Namespace) -> dict:
                 raise WevalError(f"target cycle not found: {args.cycle}")
             if unit["workflow"] != "hunting" or unit["kind"] != "target_cycle":
                 raise WevalError(f"unit is not a hunting target cycle: {args.cycle}")
+            purpose = unit.get("purpose")
+            if args.execution in ("submitted_confirmed", "submission_uncertain"):
+                if purpose != "apply":
+                    raise WevalError("a new submission result requires an apply target cycle")
             facts = {
-                "purpose": unit.get("purpose"),
+                "purpose": purpose,
                 "selection": args.selection,
                 "execution": args.execution,
                 "confirmation_basis": basis,
@@ -1577,16 +1883,34 @@ def cmd_hunting_result(args: argparse.Namespace) -> dict:
                     "run_id": unit["parent_id"],
                     "receipt": res["receipt"],
                 }
-            open_anchor = latest_invocation_anchor(con, args.cycle, args.session) or unit.get("open_anchor")
+            ensure_parent_open(con, unit)
+            if record_ref and record_status == "linked" and unit.get("parent_id"):
+                for row in con.execute(
+                    "SELECT unit_id, payload FROM events WHERE parent_id = ? AND kind = 'close' ORDER BY seq DESC",
+                    (unit["parent_id"],),
+                ).fetchall():
+                    if row["unit_id"] == args.cycle:
+                        continue
+                    sibling = json.loads(row["payload"]).get("receipt", {}).get("facts", {})
+                    if sibling.get("record_ref") == record_ref and sibling.get("record") == "linked":
+                        facts["record_replay_of"] = row["unit_id"]
+                        break
+            open_anchor = latest_invocation_anchor(con, args.cycle, args.session)
             close_anchor = find_self_anchor(args.session, "weval hunting result", args)
             effort, fact = slice_effort(args.cycle, args.session, open_anchor, close_anchor, args)
+            aggregate = aggregate_effort(
+                con,
+                args.cycle,
+                current_fact=fact,
+                current_expected=unit["status"] == "open",
+            )
             res = close_unit(
                 con,
                 args.cycle,
                 args,
                 outcome_override=args.execution,
                 facts_override=facts,
-                effort_override=effort,
+                effort_override=aggregate,
                 fact_override=fact,
                 key_override=key,
                 receipt_extra={
@@ -1692,7 +2016,12 @@ def cmd_hunting_close(args: argparse.Namespace) -> dict:
             open_anchor = latest_invocation_anchor(con, args.run, args.session)
             close_anchor = find_self_anchor(args.session, "weval hunting close", args)
             effort, fact = slice_effort(args.run, args.session, open_anchor, close_anchor, args)
-            aggregate = aggregate_effort(con, args.run, current_fact=fact)
+            aggregate = aggregate_effort(
+                con,
+                args.run,
+                current_fact=fact,
+                current_expected=unit["status"] == "open",
+            )
             measures = hunting_measures(children_of(con, args.run))
             res = close_unit(
                 con,
@@ -1747,8 +2076,10 @@ def snapshot_profile(brief_path: Path) -> dict:
         return {"present": False}
     try:
         obj = json.loads(profile.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeDecodeError):
         return {"present": False, "error": "unreadable"}
+    if not isinstance(obj, dict):
+        return {"present": False, "error": "invalid"}
     required = obj.get("required_lines")
     terminal = obj.get("terminal_line")
     if not isinstance(required, list) or not all(isinstance(x, str) for x in required) or not isinstance(terminal, str):
@@ -1766,7 +2097,7 @@ def check_reply_against_profile(file_path: Path, snapshot: dict | None) -> dict 
         return None
     try:
         text = file_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     lines = text.splitlines()
     required = snapshot.get("required_lines", [])
@@ -1782,7 +2113,7 @@ def check_reply_against_profile(file_path: Path, snapshot: dict | None) -> dict 
     }
 
 
-def checks_from_receipt(receipt: dict | None) -> dict | None:
+def checks_from_receipt(receipt: dict | None, snapshot: dict | None = None) -> dict | None:
     if not isinstance(receipt, dict):
         return None
     checks = receipt.get("checks")
@@ -1792,15 +2123,22 @@ def checks_from_receipt(receipt: dict | None) -> dict | None:
     terminal = checks.get("terminal_line")
     if not isinstance(req, list):
         return None
+    if snapshot and snapshot.get("present"):
+        snap_req = snapshot.get("required_lines")
+        if isinstance(snap_req, list) and len(req) != len(snap_req):
+            return None
     req_passed = 0
     for item in req:
-        if isinstance(item, dict) and item.get("pass") is True:
+        if not isinstance(item, dict) or not isinstance(item.get("pass"), bool):
+            return None
+        if item.get("pass") is True:
             req_passed += 1
-    terminal_pass = terminal.get("pass") if isinstance(terminal, dict) else None
+    if not isinstance(terminal, dict) or not isinstance(terminal.get("pass"), bool):
+        return None
     return {
         "required_total": len(req),
         "required_passed": req_passed,
-        "terminal_pass": terminal_pass,
+        "terminal_pass": terminal.get("pass"),
         "source": "source_json_checks",
     }
 
@@ -1808,9 +2146,16 @@ def checks_from_receipt(receipt: dict | None) -> dict | None:
 def contract_from_checks(checks: dict | None) -> str:
     if checks is None:
         return "unknown"
-    if checks.get("required_total") == checks.get("required_passed") and checks.get("terminal_pass") is True:
+    total = checks.get("required_total")
+    passed = checks.get("required_passed")
+    terminal_pass = checks.get("terminal_pass")
+    if total is None or passed is None or terminal_pass is None:
+        return "unknown"
+    if passed == total and terminal_pass is True:
         return "satisfied"
-    return "not_satisfied"
+    if terminal_pass is False or passed < total:
+        return "not_satisfied"
+    return "unknown"
 
 
 def load_receipt_file(raw: str | None) -> tuple[dict | None, str | None]:
@@ -1821,19 +2166,45 @@ def load_receipt_file(raw: str | None) -> tuple[dict | None, str | None]:
         return None, "missing"
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeDecodeError):
         return None, "unreadable"
     if not isinstance(obj, dict):
         return None, "invalid"
     return obj, None
 
 
-def delivery_observations(con: sqlite3.Connection, delivery_id: str) -> list[dict]:
+def sha256_file(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def delivery_observation_records(con: sqlite3.Connection, delivery_id: str) -> list[dict]:
     rows = con.execute(
-        "SELECT payload FROM events WHERE unit_id = ? AND kind = 'receive' ORDER BY seq",
+        "SELECT seq, event_id, payload FROM events WHERE unit_id = ? AND kind = 'receive' ORDER BY seq",
         (delivery_id,),
     ).fetchall()
-    return [json.loads(r["payload"]) for r in rows]
+    records = []
+    for row in rows:
+        payload = json.loads(row["payload"])
+        payload["observation_id"] = row["event_id"]
+        records.append({"event_id": row["event_id"], "seq": row["seq"], "payload": payload})
+    authority_rows = con.execute(
+        "SELECT seq, payload FROM events WHERE unit_id = ? AND kind = 'authority' ORDER BY seq",
+        (delivery_id,),
+    ).fetchall()
+    for row in authority_rows:
+        update = json.loads(row["payload"])
+        target = update.get("observation_id")
+        for record in records:
+            if record["event_id"] == target:
+                record["payload"]["authority"] = update.get("authority")
+    return records
+
+
+def delivery_observations(con: sqlite3.Connection, delivery_id: str) -> list[dict]:
+    return [record["payload"] for record in delivery_observation_records(con, delivery_id)]
 
 
 def derive_delivery_outcome(observations: list[dict], withdrawn: bool = False) -> str:
@@ -1844,29 +2215,25 @@ def derive_delivery_outcome(observations: list[dict], withdrawn: bool = False) -
     accepted = [o for o in observations if o.get("authority") == "accepted"]
     if not accepted:
         return "unresolved"
-    usable = [
+    usable_all = [
+        o for o in observations
+        if o.get("acquisition") == "acquired" and o.get("contract") == "satisfied"
+    ]
+    accepted_usable = [
         o for o in accepted
         if o.get("acquisition") == "acquired" and o.get("contract") == "satisfied"
     ]
-    if usable:
-        first_usable = usable[0]
-        first_index = observations.index(first_usable)
-        prior_bad = False
-        for idx, o in enumerate(observations[:first_index]):
-            if o.get("acquisition") in ("capture_only", "failed", "degraded") or o.get("contract") == "not_satisfied":
-                prior_bad = True
-                break
-        if first_usable.get("recovery") == "none" and not prior_bad:
+    if accepted_usable:
+        first_usable = usable_all[0] if usable_all else accepted_usable[0]
+        recovery = first_usable.get("recovery")
+        if recovery in (None, "unknown"):
+            return "unresolved"
+        if recovery == "none":
             return "clean"
         return "recovered"
-    has_salvageable = any(
-        o.get("acquisition") in ("acquired", "capture_only", "degraded")
-        or o.get("contract") == "not_satisfied"
-        for o in accepted
-    )
-    if has_salvageable:
+    if any(o.get("acquisition") in ("acquired", "capture_only") for o in accepted):
         return "partial"
-    if any(o.get("acquisition") == "failed" for o in accepted):
+    if any(o.get("acquisition") in ("failed", "degraded") for o in accepted):
         return "lost"
     return "unresolved"
 
@@ -1923,25 +2290,59 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
     activation_loc = loc if args.locator else None
     enabled, reason = resolve_activation("orchestrate", args.on, args.off, activation_loc)
     if not enabled:
-        return {"enabled": False, "workflow": "orchestrate", "action": "disabled", "reason": reason}
+        stopped = stop_live_continuation_on_off("orchestrate", activation_loc, reason)
+        out = {"enabled": False, "workflow": "orchestrate", "action": "disabled", "reason": reason}
+        if stopped:
+            out["previous_continuation_stopped"] = stopped
+        return out
     observed_at = now_iso()
     open_anchor = find_self_anchor(args.session, "weval orchestrate open", args)
     con = open_store()
     try:
         with transaction(con):
             live = find_live_binding(con, "orchestrate", loc) if args.locator else None
+            if reason == "live_continuation" and not live:
+                if load_config()["workflows"].get("orchestrate", False):
+                    reason = "workflow_default"
+                else:
+                    return {"enabled": False, "workflow": "orchestrate", "action": "disabled", "reason": "default_off"}
             if live:
                 unit = project_unit(con, live["unit_id"])
+                action = "resumed" if unit["status"] == "suspended" else "attached"
+                prior_slice_missing = False
+                base_key = args.key
+                if unit["status"] == "suspended":
+                    kind = "resume"
+                else:
+                    current_session = latest_start_session(con, unit["unit_id"])
+                    if current_session and current_session != args.session:
+                        prior_slice_missing = True
+                        action = "resumed"
+                        insert_event(
+                            con,
+                            unit_id=unit["unit_id"],
+                            parent_id=None,
+                            workflow="orchestrate",
+                            kind="suspend",
+                            occurred_at=None,
+                            observed_at=observed_at,
+                            source="weval",
+                            operation_key=(base_key + ":gap") if base_key else "gap:" + uuid.uuid4().hex,
+                            payload={"reason": "unsuspended session change", "session_id": current_session, "slice_captured": False},
+                        )
+                        kind = "resume"
+                    else:
+                        kind = "attach"
                 _, created = insert_event(
                     con,
                     unit_id=unit["unit_id"],
                     parent_id=None,
                     workflow="orchestrate",
-                    kind="resume" if unit["status"] == "suspended" else "attach",
+                    kind=kind,
                     occurred_at=None,
                     observed_at=observed_at,
                     source="weval",
-                    operation_key=args.key or "resume:" + uuid.uuid4().hex,
+                    operation_key=base_key or "resume:" + uuid.uuid4().hex,
                     payload={
                         "session_id": args.session,
                         "open_anchor": open_anchor,
@@ -1952,7 +2353,7 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
                 return {
                     "enabled": True,
                     "workflow": "orchestrate",
-                    "action": "resumed" if unit["status"] == "suspended" else "attached",
+                    "action": action,
                     "round_id": unit["unit_id"],
                     "unit_id": unit["unit_id"],
                     "purpose": attached["purpose"],
@@ -1961,6 +2362,8 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
                     "reason": reason,
                     "wrote": created,
                     "anchor_captured": bool(open_anchor),
+                    "pending_deliveries": pending_deliveries(con, unit["unit_id"]),
+                    "prior_slice_missing": prior_slice_missing or None,
                 }
             if not args.kind:
                 raise WevalError("--kind is required for a new round")
@@ -2054,12 +2457,29 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
                 "session_id": args.session,
                 "open_marker": None,
                 "brief_key": brief_key,
+                "brief_name": brief_path.name,
                 "profile_snapshot": profile,
                 "role": args.role,
                 "model": args.model,
                 "channel": args.channel,
                 "parent_kind": "round",
             }
+            for existing_child in children_of(con, args.round):
+                if existing_child.get("kind") == "delivery" and existing_child.get("brief_key") == brief_key:
+                    return {
+                        "enabled": True,
+                        "action": "duplicate_handover_noop",
+                        "delivery_id": existing_child["unit_id"],
+                        "unit_id": existing_child["unit_id"],
+                        "round_id": args.round,
+                        "purpose": existing_child.get("purpose"),
+                        "role": existing_child.get("role"),
+                        "model": existing_child.get("model"),
+                        "channel": existing_child.get("channel"),
+                        "profile_present": bool(profile.get("present")),
+                        "status": existing_child.get("status"),
+                        "wrote": False,
+                    }
             if args.key:
                 existing_row = event_by_key(con, args.key)
                 if existing_row is not None:
@@ -2110,6 +2530,56 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
         con.close()
 
 
+def _insert_authority_event(
+    con: sqlite3.Connection,
+    unit: dict,
+    observation_id: str,
+    authority: str,
+    session: str,
+    observed_at: str,
+    key: str | None = None,
+) -> tuple[sqlite3.Row, bool]:
+    payload = {
+        "observation_id": observation_id,
+        "authority": authority,
+        "session_id": session,
+    }
+    return insert_event(
+        con,
+        unit_id=unit["unit_id"],
+        parent_id=unit.get("parent_id"),
+        workflow="orchestrate",
+        kind="authority",
+        occurred_at=None,
+        observed_at=observed_at,
+        source="weval",
+        operation_key=key or "authority:" + uuid.uuid4().hex,
+        payload=payload,
+    )
+
+
+def _identity_hash_for_lookup(file_raw: str | None, receipt_raw: str | None) -> str | None:
+    file_digest = None
+    if file_raw:
+        path = Path(file_raw).expanduser()
+        if path.is_file():
+            file_digest = sha256_file(path)
+    receipt, receipt_error = load_receipt_file(receipt_raw)
+    if receipt_error:
+        receipt = None
+    receipt_sha = receipt.get("sha256") if isinstance(receipt, dict) and isinstance(receipt.get("sha256"), str) else None
+    consistent = not (receipt is not None and receipt_sha and file_digest and file_digest != receipt_sha)
+    if isinstance(receipt, dict) and consistent:
+        message_id = receipt.get("message_id")
+        if isinstance(message_id, str) and message_id:
+            return hashlib.sha256(canonical(("msg", message_id, receipt_sha or "")).encode("utf-8")).hexdigest()[:16]
+        if receipt_sha:
+            return hashlib.sha256(canonical(("sha", receipt_sha)).encode("utf-8")).hexdigest()[:16]
+    if file_digest:
+        return hashlib.sha256(canonical(("file", file_digest)).encode("utf-8")).hexdigest()[:16]
+    return None
+
+
 def cmd_orchestrate_receive(args: argparse.Namespace) -> dict:
     observed_at = now_iso()
     con = open_store()
@@ -2122,44 +2592,134 @@ def cmd_orchestrate_receive(args: argparse.Namespace) -> dict:
                 raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
             if unit["status"] in ("closed", "abandoned"):
                 raise WevalError(f"delivery already disposed: {args.delivery}")
+            ensure_parent_open(con, unit)
+            prior_records = delivery_observation_records(con, args.delivery)
+            prior_obs = [r["payload"] for r in prior_records]
             receipt, receipt_error = load_receipt_file(args.receipt)
-            mode = str(receipt.get("mode", "")) if isinstance(receipt, dict) else ""
+            receipt_supplied = bool(args.receipt)
             file_path = Path(args.file).expanduser() if args.file else None
             file_exists = bool(file_path and file_path.is_file())
-            checks = checks_from_receipt(receipt)
+            file_digest = sha256_file(file_path) if file_exists else None
+            mode = str(receipt.get("mode", "")) if isinstance(receipt, dict) else ""
+            mode_lower = mode.lower()
+            receipt_sha = (
+                receipt.get("sha256")
+                if isinstance(receipt, dict) and isinstance(receipt.get("sha256"), str)
+                else None
+            )
+            digest_mismatch = bool(
+                receipt is not None and receipt_sha and file_exists and file_digest != receipt_sha
+            )
+            use_receipt = receipt is not None and not digest_mismatch
+            receipt_problem = receipt_error or ("digest_mismatch" if digest_mismatch else None)
+
+            checks = None
+            if use_receipt:
+                checks = checks_from_receipt(receipt, unit.get("profile_snapshot"))
             if checks is None and file_exists:
                 checks = check_reply_against_profile(file_path, unit.get("profile_snapshot"))
-            arrival = args.arrival or ("paste" if receipt is not None else ("owner_file" if args.file else "none"))
-            acquisition = args.acquisition
-            if acquisition is None:
-                if receipt is not None:
-                    if mode == "profile" or mode == "refinement-diff-applied":
-                        acquisition = "acquired"
-                    elif mode.startswith("capture-only"):
-                        acquisition = "capture_only"
+            derived_contract = contract_from_checks(checks)
+
+            restored_receipt = bool(
+                isinstance(receipt, dict) and receipt.get("restored") is True
+            )
+            mode_restored = restored_receipt or ("restored" in mode_lower)
+            if receipt_error or (receipt is not None and not use_receipt):
+                mechanical_acquisition = "unknown"
+            elif use_receipt:
+                if mode in ("profile", "refinement-diff-applied") or mode.startswith("profile"):
+                    mechanical_acquisition = "acquired"
+                elif mode_lower.startswith("capture-only"):
+                    if mode_restored and derived_contract == "satisfied":
+                        mechanical_acquisition = "acquired"
                     else:
-                        acquisition = "unknown"
-                elif file_exists:
-                    acquisition = "acquired"
+                        mechanical_acquisition = "capture_only"
+                elif mode_restored and derived_contract == "satisfied":
+                    mechanical_acquisition = "acquired"
                 else:
-                    acquisition = "unknown"
-            contract = args.contract
-            if contract is None:
-                if checks is not None:
-                    contract = contract_from_checks(checks)
-                else:
-                    contract = "unknown"
-            recovery = args.recovery
-            if recovery is None:
-                if "marker-restored" in mode:
-                    recovery = "marker_restore"
-                elif mode.startswith("capture-only"):
+                    mechanical_acquisition = "unknown"
+            elif receipt is None and not receipt_supplied and file_exists:
+                mechanical_acquisition = "acquired"
+            else:
+                mechanical_acquisition = "unknown"
+
+            if args.contract is not None and derived_contract != "unknown" and args.contract != derived_contract:
+                raise WevalError(
+                    f"--contract {args.contract} conflicts with mechanical checks ({derived_contract})"
+                )
+            contract = derived_contract if derived_contract != "unknown" else (args.contract or "unknown")
+
+            if args.acquisition is not None and mechanical_acquisition != "unknown" and args.acquisition != mechanical_acquisition:
+                raise WevalError(
+                    f"--acquisition {args.acquisition} conflicts with mechanical evidence ({mechanical_acquisition})"
+                )
+            acquisition = args.acquisition if args.acquisition is not None else mechanical_acquisition
+
+            if args.arrival:
+                arrival = args.arrival
+            elif receipt is not None or receipt_supplied:
+                arrival = "paste"
+            elif args.file:
+                arrival = "owner_file"
+            else:
+                arrival = "none"
+
+            if args.recovery is not None:
+                recovery = args.recovery
+            elif "marker-restored" in mode_lower:
+                recovery = "marker_restore"
+            elif "collapse-restored" in mode_lower:
+                recovery = "collapse_restore"
+            elif "truncation" in mode_lower:
+                recovery = "truncation_replace"
+            elif restored_receipt:
+                recovery = "marker_restore"
+            elif mode_lower.startswith("capture-only"):
+                recovery = "unknown"
+            elif acquisition != "acquired" or contract != "satisfied":
+                recovery = "unknown"
+            elif receipt_problem:
+                recovery = "unknown"
+            else:
+                prior_cut = None
+                prior_usable_clean = False
+                prior_unknown = False
+                for prior in prior_obs:
+                    acq = prior.get("acquisition")
+                    con_ = prior.get("contract")
+                    if acq == "acquired" and con_ == "satisfied":
+                        prior_usable_clean = True
+                    if acq in ("capture_only", "failed", "degraded") or con_ == "not_satisfied":
+                        if prior_cut is None:
+                            prior_cut = prior
+                    if not (acq == "acquired" and con_ == "satisfied") and (
+                        acq == "unknown" or con_ == "unknown"
+                    ):
+                        prior_unknown = True
+                if prior_cut is not None:
+                    cause = prior_cut.get("recovery")
+                    if cause in (
+                        "acquisition_retry",
+                        "marker_restore",
+                        "collapse_restore",
+                        "truncation_replace",
+                        "other",
+                    ):
+                        recovery = cause
+                    else:
+                        recovery = "other"
+                elif prior_unknown and not prior_usable_clean:
                     recovery = "unknown"
-                elif contract == "satisfied":
+                elif prior_usable_clean:
+                    recovery = "none"
+                elif args.arrival == "owner_file" or (receipt is None and file_exists and not receipt_supplied):
+                    recovery = "unknown"
+                elif use_receipt and mode in ("profile", "refinement-diff-applied"):
                     recovery = "none"
                 else:
                     recovery = "unknown"
-            authority = args.authority or "accepted"
+
+            authority = args.authority or "candidate"
             arrival_at = None
             extracted_at = None
             if isinstance(receipt, dict):
@@ -2169,7 +2729,92 @@ def cmd_orchestrate_receive(args: argparse.Namespace) -> dict:
                     or receipt.get("refinement_message_time")
                 )
                 extracted_at = receipt.get("extracted_at")
-            digest = receipt.get("sha256") if isinstance(receipt, dict) else None
+
+            if args.key:
+                identity_basis = "explicit_key"
+                identity_tuple = ("key", args.key)
+                identity_known = True
+            elif isinstance(receipt, dict) and use_receipt:
+                message_id = receipt.get("message_id")
+                if isinstance(message_id, str) and message_id:
+                    identity_basis = "receipt_message_id"
+                    identity_tuple = ("msg", message_id, receipt_sha or "")
+                elif receipt_sha:
+                    identity_basis = "receipt_digest"
+                    identity_tuple = ("sha", receipt_sha)
+                elif file_digest:
+                    identity_basis = "file_content"
+                    identity_tuple = ("file", file_digest)
+                else:
+                    identity_basis = "receipt_content"
+                    identity_tuple = (
+                        "receipt",
+                        hashlib.sha256(canonical(receipt).encode("utf-8")).hexdigest(),
+                    )
+                identity_known = True
+            elif file_digest:
+                identity_basis = "file_content"
+                identity_tuple = ("file", file_digest)
+                identity_known = True
+            else:
+                identity_basis = "unidentified"
+                identity_tuple = (
+                    "unidentified",
+                    arrival,
+                    receipt_problem or "",
+                    acquisition,
+                    contract,
+                )
+                identity_known = False
+            identity_hash = hashlib.sha256(canonical(identity_tuple).encode("utf-8")).hexdigest()[:16]
+
+            if args.key is None:
+                existing_record = next(
+                    (
+                        record
+                        for record in prior_records
+                        if record["payload"].get("arrival_identity") == identity_hash
+                    ),
+                    None,
+                )
+                if existing_record is not None:
+                    existing_payload = existing_record["payload"]
+                    if args.authority and args.authority != existing_payload.get("authority"):
+                        _insert_authority_event(
+                            con,
+                            unit,
+                            existing_record["event_id"],
+                            args.authority,
+                            args.session,
+                            observed_at,
+                        )
+                        records = delivery_observation_records(con, args.delivery)
+                        updated = next(r for r in records if r["event_id"] == existing_record["event_id"])
+                        return {
+                            "enabled": True,
+                            "action": "authority_updated",
+                            "delivery_id": args.delivery,
+                            "round_id": unit["parent_id"],
+                            "observation": updated["payload"],
+                            "observation_id": existing_record["event_id"],
+                            "observations_count": len(records),
+                            "delivery_outcome_so_far": derive_delivery_outcome(
+                                [r["payload"] for r in records]
+                            ),
+                            "wrote": True,
+                        }
+                    return {
+                        "enabled": True,
+                        "action": "duplicate_receive_noop",
+                        "delivery_id": args.delivery,
+                        "round_id": unit["parent_id"],
+                        "observation": existing_payload,
+                        "observation_id": existing_record["event_id"],
+                        "observations_count": len(prior_records),
+                        "delivery_outcome_so_far": derive_delivery_outcome(prior_obs),
+                        "wrote": False,
+                    }
+
             observation = {
                 "arrival": arrival,
                 "acquisition": acquisition,
@@ -2179,17 +2824,19 @@ def cmd_orchestrate_receive(args: argparse.Namespace) -> dict:
                 "contract_checks": checks,
                 "receipt_mode": mode or None,
                 "receipt_schema": receipt.get("schema") if isinstance(receipt, dict) else None,
-                "receipt_error": receipt_error,
+                "receipt_error": receipt_problem,
                 "receipt_present": receipt is not None,
+                "receipt_used": use_receipt,
                 "file_present": file_exists,
                 "arrival_at": arrival_at,
                 "extracted_at": extracted_at,
-                "source_digest": digest[:12] if isinstance(digest, str) else None,
+                "source_digest": (file_digest or receipt_sha)[:12] if (file_digest or receipt_sha) else None,
+                "arrival_identity": identity_hash,
+                "identity_basis": identity_basis,
+                "identity_known": identity_known,
                 "cause": args.cause or "",
             }
-            op_key = args.key or (
-                "receive:" + args.delivery + ":" + hashlib.sha256(canonical(observation).encode("utf-8")).hexdigest()[:16]
-            )
+            op_key = args.key or ("receive:" + args.delivery + ":" + identity_hash)
             row, created = insert_event(
                 con,
                 unit_id=args.delivery,
@@ -2202,16 +2849,103 @@ def cmd_orchestrate_receive(args: argparse.Namespace) -> dict:
                 operation_key=op_key,
                 payload=observation,
             )
-            observations = delivery_observations(con, args.delivery)
+            records = delivery_observation_records(con, args.delivery)
+            if created:
+                observation["observation_id"] = row["event_id"]
+            else:
+                matched = next((r for r in records if r["event_id"] == row["event_id"]), None)
+                if matched:
+                    observation = matched["payload"]
             return {
                 "enabled": True,
                 "action": "received" if created else "duplicate_receive_noop",
                 "delivery_id": args.delivery,
                 "round_id": unit["parent_id"],
                 "observation": observation,
-                "observations_count": len(observations),
-                "delivery_outcome_so_far": derive_delivery_outcome(observations),
+                "observation_id": row["event_id"],
+                "observations_count": len(records),
+                "delivery_outcome_so_far": derive_delivery_outcome(
+                    [r["payload"] for r in records]
+                ),
                 "wrote": created,
+            }
+    finally:
+        con.close()
+
+
+def cmd_orchestrate_authority(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.delivery)
+            if unit is None:
+                raise WevalError(f"delivery not found: {args.delivery}")
+            if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
+                raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
+            if unit["status"] in ("closed", "abandoned"):
+                raise WevalError(f"delivery already disposed: {args.delivery}")
+            ensure_parent_open(con, unit)
+            records = delivery_observation_records(con, args.delivery)
+            if not records:
+                raise WevalError("delivery has no observations to update")
+            target = None
+            if args.observation:
+                target = next((record for record in records if record["event_id"] == args.observation), None)
+                if target is None:
+                    raise WevalError(f"observation not found: {args.observation}")
+            elif args.file or args.receipt:
+                identity_hash = _identity_hash_for_lookup(args.file, args.receipt)
+                if identity_hash:
+                    matches = [
+                        record
+                        for record in records
+                        if record["payload"].get("arrival_identity") == identity_hash
+                    ]
+                    if matches:
+                        target = matches[-1]
+                if target is None:
+                    raise WevalError("no existing observation matches the supplied file/receipt")
+            else:
+                target = records[-1]
+            current = target["payload"].get("authority")
+            if current == args.authority:
+                return {
+                    "enabled": True,
+                    "action": "duplicate_authority_noop",
+                    "delivery_id": args.delivery,
+                    "round_id": unit["parent_id"],
+                    "observation_id": target["event_id"],
+                    "authority": args.authority,
+                    "observations_count": len(records),
+                    "delivery_outcome_so_far": derive_delivery_outcome(
+                        [record["payload"] for record in records]
+                    ),
+                    "wrote": False,
+                }
+            _insert_authority_event(
+                con,
+                unit,
+                target["event_id"],
+                args.authority,
+                args.session,
+                observed_at,
+                key=args.key,
+            )
+            updated_records = delivery_observation_records(con, args.delivery)
+            updated = next(r for r in updated_records if r["event_id"] == target["event_id"])
+            return {
+                "enabled": True,
+                "action": "authority_updated",
+                "delivery_id": args.delivery,
+                "round_id": unit["parent_id"],
+                "observation_id": target["event_id"],
+                "observation": updated["payload"],
+                "observations_count": len(updated_records),
+                "delivery_outcome_so_far": derive_delivery_outcome(
+                    [record["payload"] for record in updated_records]
+                ),
+                "wrote": True,
             }
     finally:
         con.close()
@@ -2227,10 +2961,71 @@ def cmd_orchestrate_dispose(args: argparse.Namespace) -> dict:
                 raise WevalError(f"delivery not found: {args.delivery}")
             if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
                 raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
-            observations = delivery_observations(con, args.delivery)
+            if unit["status"] not in ("closed", "abandoned"):
+                ensure_parent_open(con, unit)
+            if args.disposition == "undecided" and not getattr(args, "final", False):
+                if unit["status"] in ("closed", "abandoned"):
+                    res = close_unit(
+                        con,
+                        args.delivery,
+                        args,
+                        outcome_override=unit.get("outcome") or "unknown",
+                        facts_override=(unit.get("receipt") or {}).get("facts", {}),
+                        effort_override=make_effort_unavailable("duplicate close"),
+                        key_override=args.key or f"dispose:{args.delivery}",
+                    )
+                    return {
+                        "enabled": True,
+                        "action": res["action"],
+                        "delivery_id": args.delivery,
+                        "round_id": unit["parent_id"],
+                        "acquisition_outcome": (res["receipt"] or {}).get("acquisition_outcome"),
+                        "receipt": res["receipt"],
+                    }
+                key = args.key or "pending-dispose:" + uuid.uuid4().hex
+                insert_event(
+                    con,
+                    unit_id=args.delivery,
+                    parent_id=unit["parent_id"],
+                    workflow="orchestrate",
+                    kind="pending_disposition",
+                    occurred_at=None,
+                    observed_at=observed_at,
+                    source="weval",
+                    operation_key=key,
+                    payload={"disposition": "undecided", "session_id": args.session},
+                )
+                return {
+                    "enabled": True,
+                    "action": "pending_disposition",
+                    "delivery_id": args.delivery,
+                    "round_id": unit["parent_id"],
+                    "acquisition_outcome": None,
+                    "receipt": None,
+                    "wrote": True,
+                }
+            records = delivery_observation_records(con, args.delivery)
+            observations = [record["payload"] for record in records]
+            if records and records[-1]["payload"].get("authority") == "candidate":
+                target = records[-1]
+                _insert_authority_event(
+                    con,
+                    unit,
+                    target["event_id"],
+                    "accepted",
+                    args.session,
+                    observed_at,
+                )
+                records = delivery_observation_records(con, args.delivery)
+                observations = [record["payload"] for record in records]
             outcome = derive_delivery_outcome(observations, withdrawn=args.withdrawn)
             contribution = args.disposition in ("used_as_is", "used_with_changes", "part_used")
-            facts = {"delivery_outcome": outcome, "disposition": args.disposition, "contribution": contribution, "withdrawn": bool(args.withdrawn)}
+            facts = {
+                "delivery_outcome": outcome,
+                "disposition": args.disposition,
+                "contribution": contribution,
+                "withdrawn": bool(args.withdrawn),
+            }
             extra_facts = parse_facts(getattr(args, "facts", None))
             if extra_facts:
                 facts.update(extra_facts)
@@ -2242,7 +3037,7 @@ def cmd_orchestrate_dispose(args: argparse.Namespace) -> dict:
                     args,
                     outcome_override=outcome,
                     facts_override=facts,
-                    effort_override=make_effort_unavailable("round-level effort only"),
+                    effort_override=make_effort_unavailable("duplicate close"),
                     key_override=key,
                 )
                 return {
@@ -2346,16 +3141,24 @@ def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
             gate_result = args.gate_result
             if gate_result is None:
                 gate_result = "not_applicable" if unit.get("gates") == "none" else "unknown"
+            if (
+                args.outcome == "delivered"
+                and unit.get("gates") == "required"
+                and gate_result not in ("passed", "waived")
+            ):
+                raise WevalError(
+                    "delivered requires required gates passed or waived; "
+                    f"gate-result is {gate_result}"
+                )
             key = args.key or f"close:{args.round}"
+            facts["gate_result"] = gate_result
             if unit["status"] in ("closed", "abandoned"):
-                dup_facts = dict(facts)
-                dup_facts.setdefault("gate_result", gate_result)
                 res = close_unit(
                     con,
                     args.round,
                     args,
                     outcome_override=args.outcome,
-                    facts_override=dup_facts,
+                    facts_override=facts,
                     effort_override=make_effort_unavailable("duplicate close"),
                     key_override=key,
                 )
@@ -2369,16 +3172,24 @@ def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
             open_anchor = latest_invocation_anchor(con, args.round, args.session)
             close_anchor = find_self_anchor(args.session, "weval orchestrate close", args)
             effort, fact = slice_effort(args.round, args.session, open_anchor, close_anchor, args)
-            aggregate = aggregate_effort(con, args.round, current_fact=fact)
+            aggregate = aggregate_effort(
+                con,
+                args.round,
+                current_fact=fact,
+                current_expected=unit["status"] == "open",
+            )
             measures = orchestrate_measures(children_of(con, args.round))
             contributing = measures.get("contributing_deliveries", 0)
-            if contributing > 0 and aggregate.get("coverage") != "unavailable":
+            if (
+                contributing > 0
+                and aggregate.get("coverage") != "unavailable"
+                and aggregate.get("missing_slices", 0) == 0
+            ):
                 measures["business_tools_per_contributing_delivery"] = round(aggregate["business_tools"] / contributing, 2)
                 measures["agent_active_s_per_contributing_delivery"] = round(aggregate["agent_active_s"] / contributing, 2)
             else:
                 measures["business_tools_per_contributing_delivery"] = None
                 measures["agent_active_s_per_contributing_delivery"] = None
-            facts["gate_result"] = gate_result
             res = close_unit(
                 con,
                 args.round,
@@ -2406,6 +3217,7 @@ def cmd_orchestrate(args: argparse.Namespace) -> dict:
     handlers = {
         "open": cmd_orchestrate_open,
         "handover": cmd_orchestrate_handover,
+        "authority": cmd_orchestrate_authority,
         "receive": cmd_orchestrate_receive,
         "dispose": cmd_orchestrate_dispose,
         "suspend": cmd_orchestrate_suspend,
@@ -2987,11 +3799,21 @@ def build_parser() -> argparse.ArgumentParser:
     orc.add_argument("--cause", default=None)
     orc.add_argument("--key", default=None)
 
+    oa = osub.add_parser("authority", help="record the authority decision for an existing observation")
+    oa.add_argument("--delivery", required=True)
+    oa.add_argument("--session", required=True)
+    oa.add_argument("--observation", default=None)
+    oa.add_argument("--file", default=None)
+    oa.add_argument("--receipt", default=None)
+    oa.add_argument("--authority", required=True, choices=("accepted", "candidate", "superseded"))
+    oa.add_argument("--key", default=None)
+
     od = osub.add_parser("dispose", help="record the integration disposition and close the delivery")
     od.add_argument("--delivery", required=True)
     od.add_argument("--session", required=True)
     od.add_argument("--disposition", required=True, choices=DISPOSITIONS)
     od.add_argument("--withdrawn", action="store_true")
+    od.add_argument("--final", action="store_true", help="close a finally undecided delivery at round close")
     od.add_argument("--facts", default=None)
     od.add_argument("--key", default=None)
 
@@ -3109,8 +3931,16 @@ def render_orchestrate(result: dict, args: argparse.Namespace) -> str:
     if cmd == "receive":
         o = result["observation"]
         return f"orchestrate delivery {result['delivery_id']}: {result.get('action')} · arrival={o['arrival']} · acquisition={o['acquisition']} · contract={o['contract']} · recovery={o['recovery']} · authority={o['authority']} · so_far={result.get('delivery_outcome_so_far')}"
+    if cmd == "authority":
+        return (
+            f"orchestrate delivery {result['delivery_id']}: {result.get('action')} · "
+            f"observation={result.get('observation_id')} · authority={result.get('authority')} · "
+            f"so_far={result.get('delivery_outcome_so_far')}"
+        )
     if cmd == "dispose":
-        r = result["receipt"]
+        r = result.get("receipt")
+        if not r:
+            return f"orchestrate delivery {result['delivery_id']}: {result.get('action')}"
         return f"orchestrate delivery {result['delivery_id']}: {result.get('acquisition_outcome')} · disposition={r.get('disposition')} · observations={len(r.get('observations', []))}"
     if cmd == "suspend":
         return f"orchestrate round {result['round_id']}: suspended · {short_effort(result.get('effort'))}"

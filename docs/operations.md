@@ -10,7 +10,7 @@ weval disable orchestrate     # future orchestrate rounds: off by default
 weval status                  # defaults, store path, live continuations
 ```
 
-- Per invocation: pass `--on` or `--off` to `weval hunting open` / `weval orchestrate open` (or to the generic `weval open`). `--off` writes nothing.
+- Per invocation: pass `--on` or `--off` to `weval hunting open` / `weval orchestrate open` (or to the generic `weval open`). `--off` on new work writes nothing; on a live enabled continuation it stops/releases that continuation as partially observed so a later unrelated invocation cannot revive it.
 - Precedence: `--off` → `--on` → live enabled continuation matching the locator → workflow default → off.
 - `disable` changes the default for future work. An already-live continuation keeps running until closed/stopped. To end live units now:
 

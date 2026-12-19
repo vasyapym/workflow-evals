@@ -61,6 +61,8 @@ class HuntingTimedEffortTests(unittest.TestCase):
             d = Path(td)
             oc = d / "opencode.db"
             make_two_session_db(oc)
+            batch = d / "batch-timed.md"
+            batch.write_text("batch")
             env = dict(os.environ)
             env["WEVAL_CONFIG"] = str(d / "config" / "config.toml")
             env["WEVAL_DATA_DIR"] = str(d / "data")
@@ -76,7 +78,7 @@ class HuntingTimedEffortTests(unittest.TestCase):
             run("enable", "hunting")
             opened = run(
                 "hunting", "open", "--session", "s1", "--purpose", "apply",
-                "--locator", "/tmp/batch-timed.md", "--opencode-db", str(oc),
+                "--locator", str(batch), "--opencode-db", str(oc),
             )
             run_id = opened["run_id"]
             self.assertTrue(opened["anchor_captured"])
@@ -86,7 +88,7 @@ class HuntingTimedEffortTests(unittest.TestCase):
             self.assertEqual(suspended["effort"]["measurement_calls"], 1)
             resumed = run(
                 "hunting", "open", "--session", "s2", "--purpose", "apply",
-                "--locator", "/tmp/batch-timed.md", "--opencode-db", str(oc),
+                "--locator", str(batch), "--opencode-db", str(oc),
             )
             self.assertEqual(resumed["run_id"], run_id)
             self.assertEqual(resumed["action"], "resumed")

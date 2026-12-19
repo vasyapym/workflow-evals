@@ -158,7 +158,13 @@ class OrchestrateAdapterTests(unittest.TestCase):
         self.assertEqual(r1["observation"]["acquisition"], "acquired")
         self.assertEqual(r1["observation"]["contract"], "satisfied")
         self.assertEqual(r1["observation"]["recovery"], "none")
-        self.assertEqual(r1["delivery_outcome_so_far"], "clean")
+        self.assertEqual(r1["observation"]["authority"], "candidate")
+        self.assertEqual(r1["delivery_outcome_so_far"], "unresolved")
+        auth1 = self.run_json(
+            "orchestrate", "authority", "--delivery", d1, "--session", "s1",
+            "--observation", r1["observation_id"], "--authority", "accepted",
+        )
+        self.assertEqual(auth1["delivery_outcome_so_far"], "clean")
         dis1 = self.run_json(
             "orchestrate", "dispose", "--delivery", d1, "--session", "s1", "--disposition", "used_as_is"
         )
@@ -171,11 +177,15 @@ class OrchestrateAdapterTests(unittest.TestCase):
         saved_reply, _ = self.make_reply_files("2-saved")
         rs = self.run_json(
             "orchestrate", "receive", "--delivery", d2, "--session", "s1",
-            "--file", str(saved_reply), "--arrival", "owner_file",
+            "--file", str(saved_reply), "--arrival", "owner_file", "--recovery", "none",
         )
         self.assertEqual(rs["observation"]["acquisition"], "acquired")
         self.assertEqual(rs["observation"]["contract"], "satisfied")
-        self.assertEqual(rs["delivery_outcome_so_far"], "clean")
+        self.assertEqual(rs["observation"]["authority"], "candidate")
+        self.run_json(
+            "orchestrate", "authority", "--delivery", d2, "--session", "s1",
+            "--observation", rs["observation_id"], "--authority", "accepted",
+        )
         refined_reply, refined_receipt = self.make_reply_files(
             "2-refined", mode="refinement-diff-applied", checks_pass=None, message_id="msg_2"
         )
@@ -199,7 +209,11 @@ class OrchestrateAdapterTests(unittest.TestCase):
         )
         self.assertEqual(rc["observation"]["acquisition"], "capture_only")
         self.assertEqual(rc["observation"]["contract"], "not_satisfied")
-        self.assertEqual(rc["delivery_outcome_so_far"], "partial")
+        self.assertEqual(rc["delivery_outcome_so_far"], "unresolved")
+        self.run_json(
+            "orchestrate", "authority", "--delivery", d3, "--session", "s1",
+            "--observation", rc["observation_id"], "--authority", "accepted",
+        )
         rep_reply, rep_receipt = self.make_reply_files(
             "3-repaired", mode="capture-only+marker-restored", checks_pass=True, message_id="msg_4"
         )
@@ -220,7 +234,7 @@ class OrchestrateAdapterTests(unittest.TestCase):
             "orchestrate", "receive", "--delivery", d4, "--session", "s1",
             "--arrival", "none", "--acquisition", "failed",
         )
-        self.assertEqual(rlost["delivery_outcome_so_far"], "lost")
+        self.assertEqual(rlost["delivery_outcome_so_far"], "unresolved")
         dis4 = self.run_json("orchestrate", "dispose", "--delivery", d4, "--session", "s1", "--disposition", "not_used")
         self.assertEqual(dis4["acquisition_outcome"], "lost")
 
@@ -293,8 +307,12 @@ class OrchestrateAdapterTests(unittest.TestCase):
         self.assertEqual(closed["receipt"]["children"]["unresolved"], [d])
         self.assertEqual(closed["receipt"]["measures"]["open_deliveries"], 1)
         self.assertEqual(closed["receipt"]["measures"]["handed_over"], 1)
-        # duplicate dispose is idempotent and conflicting outcome errors
-        self.run_json("orchestrate", "dispose", "--delivery", d, "--session", "s2", "--disposition", "used_as_is")
+        # a late child write against an already-closed parent is rejected explicitly
+        late = self.run_cli(
+            "--json", "orchestrate", "dispose", "--delivery", d, "--session", "s2", "--disposition", "used_as_is"
+        )
+        self.assertNotEqual(late.returncode, 0)
+        self.assertIn("parent round already closed", late.stderr)
 
     def test_receive_duplicate_and_profile_missing(self) -> None:
         self.run_json("enable", "orchestrate")
@@ -350,7 +368,7 @@ class OrchestrateAdapterTests(unittest.TestCase):
             "--outcome", "delivered", "--gate-result", "passed", "--opencode-db", str(oc),
         )
         effort = closed["receipt"]["effort"]
-        self.assertEqual(effort["coverage"], "partial")
+        self.assertEqual(effort["coverage"], "exact_scoped")
         self.assertEqual(effort["business_tools"], 1)
         self.assertEqual(effort["measurement_calls"], 2)
         self.assertEqual(effort["elapsed_ms"], 2000)

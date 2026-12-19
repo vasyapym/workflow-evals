@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -93,7 +94,8 @@ class HistoryViewTests(unittest.TestCase):
             reply.write_text("COMPLETE\n" if valid else "damaged")
             receipt = self.round_dir / "replies" / f"{stem}.md.source.json"
             receipt.write_text(json.dumps({
-                "schema": 1, "mode": "profile", "sha256": "a" * 64,
+                "schema": 1, "mode": "profile",
+                "sha256": hashlib.sha256(reply.read_bytes()).hexdigest(),
                 "message_time": "2026-12-19T10:00:00Z",
             }))
             return reply, receipt
@@ -182,7 +184,7 @@ class HistoryViewTests(unittest.TestCase):
     def test_hunting_compare_pooled_before_after(self) -> None:
         self.run_json("enable", "hunting")
         time.sleep(0.01)
-        _, r1 = self.make_hunting_run([("proceed", "submitted_confirmed", ("--record-status", "linked",))])
+        _, r1 = self.make_hunting_run([("proceed", "submitted_confirmed", ("--record-status", "missing",))])
         time.sleep(0.01)
         _, r2 = self.make_hunting_run([("skip", "not_attempted", ())])
         cmp = self.run_json(

@@ -38,13 +38,23 @@ class ExportTests(unittest.TestCase):
     def test_export_hunting_and_orchestrate_content_free(self) -> None:
         self.run_json("enable", "hunting")
         self.run_json("enable", "orchestrate")
+        artifact = self.dir / "hunting" / "state" / "records" / "2026-12-19-acme-deadbeef.md"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("record artifact")
+        ledger = self.dir / "hunting" / "state" / "claims-log.md"
+        ledger.write_text(
+            "# Claims log\n"
+            "Acme | vacancy 1 | 2026-12-19 | PHP | — | artifact:state/records/2026-12-19-acme-deadbeef.md#letter "
+            "| 220000 | — | нет | нет | нет | нет | letter | [active] sent; "
+            "artifact:state/records/2026-12-19-acme-deadbeef.md#details\n"
+        )
         run = self.run_json("hunting", "open", "--session", "s1", "--purpose", "apply")["run_id"]
         cycle = self.run_json("hunting", "target", "--run", run, "--session", "s1", "--reference", "secret-ref")["cycle_id"]
         self.run_json(
             "hunting", "result", "--cycle", cycle, "--session", "s1",
             "--selection", "proceed", "--execution", "submitted_confirmed",
             "--confirmation-basis", "observed_submission_confirmation",
-            "--record-status", "linked", "--sync", "ok",
+            "--record-artifact", "artifact:state/records/2026-12-19-acme-deadbeef.md#details", "--sync", "ok",
         )
         self.run_json("hunting", "close", "--run", run, "--session", "s1", "--outcome", "completed")
 

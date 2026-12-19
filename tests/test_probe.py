@@ -146,7 +146,7 @@ class ProbeTests(unittest.TestCase):
         add_assistant(self.con, "a0", 900, 1300)   # overlaps left boundary, clipped to 1000..1300
         add_assistant(self.con, "a1", 1250, 2200)  # overlaps previous assistant; union continues
         add_tool(self.con, "m1", 1, 1800, 2400, "completed", "c1", "work")
-        add_assistant(self.con, "a2", 2900, None)  # in progress at close; clipped to right 3000
+        add_assistant(self.con, "m3", 2900, None)  # enclosing close turn still streaming; clipped to right 3000
         add_tool(self.con, "m3", 1, 3000, None, "running", "close", "probe close")
         self.con.commit()
         state = {"session_id": SID, "left_ms": 1000, "open_anchor": open_a}

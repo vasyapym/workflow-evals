@@ -211,9 +211,11 @@ class HuntingAdapterTests(unittest.TestCase):
 
     def test_target_reference_resume_and_timed_continuation(self) -> None:
         # Enable via explicit --on while the persistent default stays off.
+        batch_file = self.dir / "batch-file-hunting-test.md"
+        batch_file.write_text("batch")
         first = self.run_json(
             "hunting", "open", "--session", "s1", "--purpose", "apply",
-            "--locator", "/tmp/batch-file-hunting-test.md", "--on",
+            "--locator", str(batch_file), "--on",
         )
         run = first["run_id"]
         self.assertEqual(first["action"], "opened")
@@ -235,7 +237,7 @@ class HuntingAdapterTests(unittest.TestCase):
         # default config is still off; same locator in a new timer session resumes the run
         cont = self.run_json(
             "hunting", "open", "--session", "s2", "--purpose", "apply",
-            "--locator", "/tmp/batch-file-hunting-test.md",
+            "--locator", str(batch_file),
         )
         self.assertTrue(cont["enabled"])
         self.assertEqual(cont["reason"], "live_continuation")
@@ -281,7 +283,7 @@ class HuntingAdapterTests(unittest.TestCase):
             "--sync", "ok", "--opencode-db", str(oc),
         )
         effort = result["receipt"]["effort"]
-        self.assertEqual(effort["coverage"], "partial")
+        self.assertEqual(effort["coverage"], "exact_scoped")
         self.assertEqual(effort["business_tools"], 1)
         self.assertEqual(effort["measurement_calls"], 1)
         self.assertEqual(effort["elapsed_ms"], 500)

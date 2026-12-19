@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -133,7 +134,12 @@ def tool_key(call_id: str | None, message_id: str, ordinal: int) -> str:
 
 
 def load_tool_rows(con: sqlite3.Connection, session_id: str, with_command: bool = False) -> list[dict]:
-    command_sql = ", json_extract(data, '$.state.input.command') AS command_text" if with_command else ""
+    command_sql = (
+        ", json_extract(data, '$.state.input.command') AS command_text, "
+        "json_extract(data, '$.state.input') AS input_json"
+        if with_command
+        else ""
+    )
     rows = con.execute(
         f"""
         SELECT message_id, ordinal, call_id, time_created,
@@ -165,6 +171,7 @@ def load_tool_rows(con: sqlite3.Connection, session_id: str, with_command: bool 
         }
         if with_command:
             item["command_text"] = r["command_text"] or ""
+            item["input_json"] = r["input_json"] or ""
         out.append(item)
     return out
 
@@ -196,6 +203,7 @@ def dedupe_tools(rows: list[dict]) -> list[dict]:
         }
         if "command_text" in first:
             item["command_text"] = first.get("command_text", "")
+            item["input_json"] = first.get("input_json", "")
         out.append(item)
     out.sort(key=lambda r: (r["ran_ms"] is None, r["ran_ms"] or 0, r["row_created_ms"], r["key"]))
     return out
@@ -218,6 +226,32 @@ def union_ms(intervals: list[tuple[int, int]]) -> int:
     return total
 
 
+ADAPTER_COLLECTOR_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:[^\s'\"]*/)?(?:python3?\s+)?"
+    r"(?:--json\s+)?[^\s'\"]*weval\s+(?:--json\s+)?(?:hunting|orchestrate)\s+"
+    r"(?:open|target|result|suspend|close|handover|receive|dispose|authority)\b"
+)
+ADAPTER_SHEET_RE = re.compile(r"workflow-evals[/\\]+docs[/\\]+adapters[/\\]+(?:hunting|orchestrate)\.md\b")
+ADAPTER_READ_CMD_RE = re.compile(
+    r"^\s*(?:cat|head|tail|sed|less|more|nl|rg|grep)\s+[^;&|]*workflow-evals[/\\]+docs[/\\]+adapters[/\\]+(?:hunting|orchestrate)\.md\b"
+)
+
+
+def is_collector_command(command: str, phrases: tuple[str, ...]) -> bool:
+    if phrases == ("weval",):
+        return bool(ADAPTER_COLLECTOR_RE.search(command or ""))
+    return any(phrase in (command or "") for phrase in phrases)
+
+
+def is_adapter_setup_read(tool: dict) -> bool:
+    tool_name = str(tool.get("tool_name") or "").lower()
+    command = tool.get("command_text", "") or ""
+    if tool_name in ("shell", "bash", "execute"):
+        return bool(ADAPTER_READ_CMD_RE.match(command))
+    input_json = tool.get("input_json", "") or ""
+    return tool_name in ("read", "read_file", "view", "open") and bool(ADAPTER_SHEET_RE.search(input_json))
+
+
 def compute_slice(
     con: sqlite3.Connection,
     state: dict,
@@ -235,7 +269,7 @@ def compute_slice(
     if collector_phrases:
         for t in tools:
             command = t.get("command_text", "")
-            if any(phrase in command for phrase in collector_phrases):
+            if is_collector_command(command, collector_phrases) or is_adapter_setup_read(t):
                 collector_keys.add(t["key"])
 
     in_slice = [t for t in tools if t["ran_ms"] is not None and left <= t["ran_ms"] < right]
@@ -273,14 +307,33 @@ def compute_slice(
     ).fetchall()
     assistant_intervals: list[tuple[int, int]] = []
     provisional_assistant: list[dict] = []
+    unresolved_assistant_intervals: list[dict] = []
+    assistant_starts = [
+        (r["data_created"] or r["time_created"])
+        for r in msg_rows
+        if (r["data_created"] or r["time_created"]) is not None
+        and (r["data_created"] or r["time_created"]) < right
+    ]
+    latest_assistant_start = max(assistant_starts) if assistant_starts else None
     for r in msg_rows:
         start = r["data_created"] or r["time_created"]
         end = r["completed"]
         if start is None or start >= right or (end is not None and end <= left):
             continue
         if end is None:
-            provisional_assistant.append({"message_id": r["id"], "clipped_to_right": True})
-            end = right
+            is_close_turn = (
+                r["id"] == close_anchor["message_id"]
+                or (start >= left and start == latest_assistant_start)
+            )
+            if is_close_turn:
+                provisional_assistant.append({"message_id": r["id"], "clipped_to_right": True})
+                end = right
+            else:
+                if start >= left:
+                    unresolved_assistant_intervals.append(
+                        {"message_id": r["id"], "status": "missing_completion"}
+                    )
+                continue
         s, e = max(start, left), min(end, right)
         if e > s:
             assistant_intervals.append((s, e))
@@ -289,15 +342,28 @@ def compute_slice(
     tool_intervals: list[tuple[int, int]] = []
     provisional_tools: list[dict] = []
     unresolved_tool_intervals: list[dict] = []
+    close_turn_message = close_anchor["message_id"]
+    anchor_keys = {state["open_anchor"]["key"], close_anchor["key"]}
     for t in tools:
         ran = t["ran_ms"]
         if ran is None or ran >= right:
             continue
         comp = t["completed_ms"]
         if comp is None:
+            if ran < left:
+                # Historical incomplete/stale row from before this slice.
+                continue
             if t["status"] == "running":
-                provisional_tools.append({"key": t["key"], "status": t["status"], "clipped_to_right": True})
-                comp = right
+                if t["key"] in anchor_keys:
+                    continue
+                if t["message_id"] == close_turn_message:
+                    provisional_tools.append({"key": t["key"], "status": t["status"], "clipped_to_right": True})
+                    comp = right
+                else:
+                    # Stale running row outside the established close turn.
+                    continue
+            elif t["key"] in anchor_keys:
+                continue
             else:
                 unresolved_tool_intervals.append({"key": t["key"], "status": t["status"]})
                 continue
@@ -308,8 +374,8 @@ def compute_slice(
             tool_intervals.append((s, e))
 
     active_ms = union_ms(assistant_intervals + tool_intervals)
-    provisional = bool(provisional_assistant or provisional_tools or unresolved_tool_intervals)
-    coverage = "partial" if provisional else "exact_scoped"
+    provisional = bool(provisional_assistant or provisional_tools)
+    coverage = "partial" if (provisional or unresolved_tool_intervals or unresolved_assistant_intervals) else "exact_scoped"
 
     return {
         "event": "close",
@@ -337,14 +403,20 @@ def compute_slice(
             "anchors": "exact_scoped",
             "intervals": coverage,
             "provisional": provisional,
+            "exclusion": "narrow collector commands and adapter-sheet setup reads",
             "assistant_in_progress_clipped": provisional_assistant,
             "running_tools_clipped": provisional_tools,
             "unresolved_tool_intervals": unresolved_tool_intervals,
+            "unresolved_assistant_intervals": unresolved_assistant_intervals,
         },
         "notes": [
             "Tool intervals and assistant intervals are unioned, never summed.",
-            "Collector boundary calls are excluded from business_tools and shown as measurement_calls_in_slice.",
-            "The enclosing assistant message is still streaming at close; its interval is clipped to the close boundary.",
+            "Coverage excludes recognized weval collector boundary commands and identifiable adapter-sheet setup reads from business_tools; other measurement overhead is not excluded.",
+            *(
+                ["The enclosing assistant message is still streaming at close; its interval is clipped to the close boundary."]
+                if provisional_assistant
+                else []
+            ),
         ],
     }
 
