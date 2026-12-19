@@ -20,6 +20,7 @@ weval stop --unit <unit_id> --key revoke-<unit_id>
 ```
 
 - When off, the skills make no eval writes/scans/prompts; workflow tools and artifacts are unchanged. Nothing needs to be migrated or rolled back.
+- To keep a content-free log in git/files: `weval export --workflow hunting --out <dir>` / `weval export --workflow orchestrate --out <dir>` (writes `<workflow>-receipts.md` and `.json`; explicit, not automatic; commit the directory yourself if desired).
 
 ## Full reversion (remove the eval hooks)
 

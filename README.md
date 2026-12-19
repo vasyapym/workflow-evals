@@ -66,6 +66,10 @@ When `orchestrate` evals are enabled (`weval enable orchestrate`), the skill cal
 - `weval friction --workflow <hunting|orchestrate>` — recurring documented friction across measured history, grouping affected units once per cause and showing distinct parent runs affected plus representative IDs (e.g. blocked after selection, sync failure, marker restoration, lost delivery).
 - `weval compare --workflow <hunting|orchestrate> --boundary <ISO time> [--purpose <purpose>] [--expectation "text"] [--counter-metric <metric.path>]` — pooled before/after counts over comparable closed parent units split at a named boundary, with definitions, coverage, optional counter-measure and an explicit no-significance/no-causal-claim note. It does not declare winners.
 
+## Export receipts to repository/files
+
+`weval export --workflow <hunting|orchestrate> --out <directory> [--since ISO] [--until ISO]` writes two content-free files into the chosen directory: `<workflow>-receipts.md` (human-readable log, one section per closed root run/round with measures, effort and child summaries) and `<workflow>-receipts.json` (structured receipts + children). Receipts contain only opaque IDs, counts, timings, outcomes, dispositions and recovery/coverage metadata — no letters, message text, briefs, URLs or tool input/output. Export is explicit, not automatic; commit the directory yourself if you want it in git.
+
 ## Operations
 
 Turn-on/off and full reversion instructions: `docs/operations.md`.

@@ -2707,6 +2707,137 @@ def cmd_compare(args: argparse.Namespace) -> dict:
     }
 
 
+# ---------- explicit content-free receipt export ----------
+
+def strip_internal(value: object) -> object:
+    if isinstance(value, dict):
+        return {k: strip_internal(v) for k, v in value.items() if not k.startswith("_")}
+    if isinstance(value, list):
+        return [strip_internal(v) for v in value]
+    return value
+
+
+def render_export_markdown(workflow: str, exported_at: str, units: list[dict], since: str | None, until: str | None) -> str:
+    lines = [
+        f"# workflow-evals receipts — {workflow}",
+        "",
+        f"Exported: {exported_at}",
+        "Source: local workflow-evals journal (content-free metadata only)",
+        f"Roots: {len(units)}",
+    ]
+    if since or until:
+        lines.append(f"Window: since={since or '—'} until={until or '—'}")
+    lines.append("")
+    for item in units:
+        root = item["receipt"]
+        root_id = root.get("unit_id", "")
+        lines.append(f"## {root.get('closed_at', '')} · {root_id} · {root.get('kind', '')} · {root.get('status', '')}")
+        lines.append("")
+        lines.append(f"- outcome: {root.get('outcome')}")
+        if root.get("purpose"):
+            lines.append(f"- purpose: {root['purpose']}")
+        if workflow == "orchestrate" and root.get("gate_result"):
+            lines.append(f"- gate: {root['gate_result']}")
+        effort = root.get("effort") or {}
+        if effort.get("coverage") == "unavailable":
+            lines.append(f"- effort: unavailable ({effort.get('reason')})")
+        else:
+            lines.append(
+                f"- effort: {effort.get('business_tools')} business tools, {effort.get('measurement_calls')} measurement calls, "
+                f"{effort.get('elapsed_s')}s elapsed, {effort.get('agent_active_s')}s active, coverage {effort.get('coverage')}"
+            )
+        m = root.get("measures")
+        if m:
+            lines.append("- measures: `" + json.dumps(strip_internal(m), sort_keys=True, ensure_ascii=False) + "`")
+        children = item.get("children", [])
+        if children:
+            lines.append(f"- children ({len(children)}):")
+            for child in children:
+                if workflow == "hunting":
+                    f = child.get("facts", {})
+                    lines.append(
+                        f"  - {child.get('closed_at', '')} · {child.get('unit_id')} · {child.get('kind')} · {child.get('outcome')}"
+                        f" · selection={f.get('selection')} · execution={f.get('execution')} · record={f.get('record')}"
+                        f" · sync={f.get('sync')}"
+                    )
+                else:
+                    obs = child.get("observations", [])
+                    recovery = sorted({o.get("recovery") for o in obs if o.get("recovery") not in (None, "none", "unknown")})
+                    lines.append(
+                        f"  - {child.get('closed_at', '')} · {child.get('unit_id')} · {child.get('kind')} · {child.get('outcome')}"
+                        f" · disposition={child.get('disposition')} · observations={len(obs)}"
+                        + (f" · recovery={','.join(recovery)}" if recovery else "")
+                    )
+        lines.append("")
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def cmd_export(args: argparse.Namespace) -> dict:
+    workflow = validate_workflow(args.workflow)
+    if workflow not in ("hunting", "orchestrate"):
+        raise WevalError("export supports --workflow hunting|orchestrate")
+    since_ms = iso_to_ms(args.since) if args.since else None
+    until_ms = iso_to_ms(args.until) if args.until else None
+    if args.since and since_ms is None:
+        raise WevalError("--since must be ISO-8601")
+    if args.until and until_ms is None:
+        raise WevalError("--until must be ISO-8601")
+    con = open_read_store_required()
+    try:
+        all_receipts = load_closed_receipts(con, workflow)
+    finally:
+        con.close()
+    root_kind = "run" if workflow == "hunting" else "round"
+    roots = [r for r in all_receipts if r.get("kind") == root_kind]
+    selected_roots = []
+    for root in roots:
+        ms = iso_to_ms(root.get("closed_at"))
+        if ms is None:
+            continue
+        if since_ms is not None and ms < since_ms:
+            continue
+        if until_ms is not None and ms > until_ms:
+            continue
+        selected_roots.append(root)
+    selected_roots.sort(key=lambda r: (r.get("closed_at") or "", r.get("unit_id") or ""))
+    children_by_parent: dict[str, list[dict]] = {}
+    for receipt in all_receipts:
+        parent = receipt.get("parent_id")
+        if parent:
+            children_by_parent.setdefault(parent, []).append(receipt)
+    units = []
+    for root in selected_roots:
+        children = sorted(
+            children_by_parent.get(root["unit_id"], []),
+            key=lambda r: (r.get("closed_at") or "", r.get("unit_id") or ""),
+        )
+        units.append({"receipt": strip_internal(root), "children": [strip_internal(c) for c in children]})
+    out_dir = Path(args.out).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exported_at = now_iso()
+    json_path = out_dir / f"{workflow}-receipts.json"
+    md_path = out_dir / f"{workflow}-receipts.md"
+    payload = {
+        "schema": 1,
+        "exported_at": exported_at,
+        "workflow": workflow,
+        "content_free": True,
+        "filters": {"since": args.since, "until": args.until},
+        "units": units,
+    }
+    json_path.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    md_path.write_text(render_export_markdown(workflow, exported_at, units, args.since, args.until), encoding="utf-8")
+    return {
+        "enabled": True,
+        "workflow": workflow,
+        "out_dir": str(out_dir),
+        "roots_exported": len(units),
+        "markdown": str(md_path),
+        "json": str(json_path),
+        "content_free": True,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="weval", description="workflow work receipts companion")
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
@@ -2890,6 +3021,12 @@ def build_parser() -> argparse.ArgumentParser:
     cmp.add_argument("--expectation", default=None)
     cmp.add_argument("--counter-metric", default=None)
 
+    ex = sub.add_parser("export", help="write content-free receipt logs (markdown + json) to a directory")
+    ex.add_argument("--workflow", required=True, choices=("hunting", "orchestrate"))
+    ex.add_argument("--out", required=True)
+    ex.add_argument("--since", default=None)
+    ex.add_argument("--until", default=None)
+
     return p
 
 
@@ -2911,6 +3048,7 @@ HANDLERS = {
     "orchestrate": cmd_orchestrate,
     "friction": cmd_friction,
     "compare": cmd_compare,
+    "export": cmd_export,
 }
 
 
@@ -2994,6 +3132,8 @@ def render_human(command: str, result: dict, args: argparse.Namespace | None = N
         return render_hunting(result, args)
     if command == "orchestrate":
         return render_orchestrate(result, args)
+    if command == "export":
+        return f"exported {result['roots_exported']} {result['workflow']} roots (content-free) to {result['out_dir']}: {result['markdown']} and {result['json']}"
     if command == "friction":
         if not result["causes"]:
             return f"{result['workflow']}: no documented friction in measured history"
