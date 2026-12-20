@@ -1,0 +1,80 @@
+diff --git a/SKILL.md b/SKILL.md
+index 904a985..011f336 100644
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -7,6 +7,9 @@ description: Run the hand-relayed loop between this coding-agent session and non
+ 
+ The user relays briefs by hand: you write a brief for a separate specialist chat and acquire its reply from captured message text or a saved file, with chat transcription a degraded last resort. The specialist has no tools, no repository and no knowledge of this session — what is not in the brief does not exist for it. You own every read, write, decision and integration. Give the specialist judgment where the task leaves room, or a fixed execution contract where the transformation is settled; acceptance stays with you.
+ 
++## Evals (default off)
++With `weval` on PATH, at round start always probe `weval orchestrate open` per `~/Documents/workflow-evals/docs/adapters/orchestrate.md` at the round's own existing unique identity path (never a shared brief directory), and use that same locator for continuation. If disabled, make no further eval calls. When enabled follow that sheet: fresh handoff/reply sessions resolve the same continuation by locator; handover/receive/authority at actual boundaries; dispose once when acquisition/version and integration decision are terminal; `suspend` before a handoff; close rules and short receipt in the report. Evals never change brief/reply tools, cleanup or policy; on weval error mention once and continue.
++
+ ## Open the session
+ 
+ Before any work, read the user's standing declarations root, `~/.config/orchestrate/declarations.md` — a symlink to `~/.config/opencode/skills/orchestrate/declarations/core.md`; core.md's map names every part and moment by absolute path, and the keys (`briefs`, `rounds`, `bytecheck`, `byte-check`, `obsidian`) live in the machine block, named by absolute path; if the root is missing or unreadable, fall back to reading the installed `~/.config/opencode/skills/orchestrate/declarations/core.md` directly and say so. Read the parts whole at their moments; nothing writes the root — adopted defaults are edited into their one homes (capacities: roster.md; keys: the machine block). A `references:` line may name read-only trees that are not the repository (name → path: a vendor or kernel copy, a sibling checkout); route questions about them through a sub-agent, cite what it finds as reference facts under the tree's name — never as repository facts — and write nothing there.
+@@ -74,18 +77,21 @@ Close with an output contract — what to return, in what order; a size cap insi
+ 
+ ## Hand it over
+ 
+-One brief at a time. Save it as `<n>-<slug>.md` in the session's brief folder — one brief per file and nothing else in it, so the user copies the file whole; round folders and other session files may live beside the briefs. The user chooses the folder; if none is named, create a new empty one outside any tree a gate, a byte-check or a sync client covers, say where it is, and use only it. If the folder already holds numbered briefs — from any project — continue at the next number; in a fresh folder, start at 1. Then tell the user, without echoing the brief into chat: path and size; the capacity it targets and why, in one line; whether it opens a new chat or continues an earlier brief's thread. Note the hand-over time: acquisition scopes its search by it. Wait for the reply or its file path.
++One brief at a time. Save it as `<n>-<slug>.md` in the session's brief folder — one brief per file and nothing else in it, so the user copies the file whole; round folders and other session files may live beside the briefs. The user chooses the folder; if none is named, create a new empty one outside any tree a gate, a byte-check or a sync client covers, say where it is, and use only it. If the folder already holds numbered briefs — from any project — continue at the next number; in a fresh folder, start at 1. Then tell the user, without echoing the brief into chat: path and size; the capacity it targets and why, in one line; whether it opens a new chat or continues an earlier brief's thread. Note the hand-over time: acquisition scopes its search by it. Wait for the reply or its file path. Evals enabled: at this actual hand-over register the request with `weval orchestrate handover` (adapter sheet; one brief file is one delivery and a retry returns the same `delivery_id`); never infer a hand-over from `check.py brief` alone.
+ 
+ ## Take the reply
+ 
+ Acquire the reply once, by the ladder in `bytecheck.md`'s Harvest — it applies with byte-checking on or off — and work from its file: pass paths to sub-agents, cut and place accepted artifacts by command, never re-type a harvest. An acquired file proves received text, not upstream fidelity; identify transport repairs as your edits. Salvage-integrate, never trust wholesale: check each part against the repository and the requirements, keep what holds, correct or reject the rest. A verdict is input, not instruction — act on what you can confirm against the code and what serves the task. The thinker's reply is the one exception: its facts and artifacts are checked like any other's, and where its facts hold, its decisions and its division are instruction (`thinker.md`). For an Executor, acceptance follows the frozen contract and task verifier, not an improvised rewrite of either. A cut-off reply is not continued with "go on"; the next brief carries what arrived. Compose the next brief from the repository and validation results as they are, not as the reply claims. A reply that brings a costly-to-undo structure nobody chose — a new layer, dependency or pattern — is not integrated on its own say-so: that part waits on `decision.md`. Before you choose between results on the user's behalf, with nothing settled to say which, read `questions.md`: that choice is the user's or the thinker's, not yours.
+ 
++Evals enabled: record each actual acquisition/failure with `weval orchestrate receive` when its evidence is available and before cleanup or replacement (normal paste, saved-file, capture-only, repaired, refinement and explicit failure; never rerun acquisition), and record authority decisions against the existing arrival without reimporting. Call `weval orchestrate dispose` once when the delivery's acquisition/version and integration decision are terminal; leave pending repair/refinement deliveries open until then.
++
+ ## Close the round
+ 
+ 1. **Thinker's close** (`thinker.md`): on a round the thinker led and did not deliver alone, one closing brief to it before the review pass — its verdict, and its improvements: made when few, listed when many. What it makes is integrated first, so the review pass covers it.
+ 2. **Review pass** (`review.md`): a bug-finding brief over what the round produced, before any gate. By default one pass to the Iterative capacity; the user may name other reviewers or ask for several in turn. It looks for what would break, not for polish.
+ 3. **Byte-exact verification** (`bytecheck.md`) after the last edit, where the user asked for it. Under hand integration it proves the tree untouched and renders the deliverable's diff book.
+ 4. **Gates** — state the expected wait before launching each. Under hand integration they run after the user applies the change; say which you could not run.
+-5. **Report**: what was integrated and what rejected, where deliverables lie, gate results, blockers, validation you could not perform; on a thinker-led round, the thinker's decisions in a line each, and — where a closing brief ran — its list and `next` verbatim; and, in a line, anything the repository made go wrong a second time this session — the same correction from the user, the same kind of finding, the same wrong place searched — as a candidate for `correction.md`, named, not acted on.
++5. **Evals enabled** (adapter sheet): finish known delivery decisions before closing; dispose any remaining terminal deliveries (add `--final` for finally undecided), then `weval orchestrate close --round ... --outcome ... --gate-result ...` before cleanup. Keep the actual gate result: required gates not passed/waived cannot be `delivered`; use a non-delivered outcome. Include the short receipt in the report.
++6. **Report**: what was integrated and what rejected, where deliverables lie, gate results, blockers, validation you could not perform; on a thinker-led round, the thinker's decisions in a line each, and — where a closing brief ran — its list and `next` verbatim; and, in a line, anything the repository made go wrong a second time this session — the same correction from the user, the same kind of finding, the same wrong place searched — as a candidate for `correction.md`, named, not acted on.
+ 
+ `questions.md`, `decision.md`, `correction.md`, `mailbox.md`, `review.md`, `thinker.md`, `bytecheck.md`, `executor.md` and `handoff.md` sit beside this file; read each when its moment comes, not at the start — `mailbox.md` when the session opens on agent-jobs mailbox work and again at its close. Asked for only one of them, run it alone under the rules above.
+diff --git a/commands/o-brief.md b/commands/o-brief.md
+index b27e4d9..ebaefc6 100644
+--- a/commands/o-brief.md
++++ b/commands/o-brief.md
+@@ -7,4 +7,4 @@ description: compose an orchestrate brief — inlines the compose parts (core, b
+ 
+ !`cat ~/.config/opencode/skills/orchestrate/declarations/roster.md`
+ 
+-First act: copy ~/.config/opencode/skills/orchestrate/declarations/brief-skeleton.md into the brief folder as `<n>-<slug>.md` by command, fill every `<…>` placeholder, run ~/.config/opencode/skills/orchestrate/check.py brief, and put its two lines (VERDICT and HARVEST) into the hand-over message. The ask: $ARGUMENTS
++First act: copy ~/.config/opencode/skills/orchestrate/declarations/brief-skeleton.md into the brief folder as `<n>-<slug>.md` by command, fill every `<…>` placeholder, run ~/.config/opencode/skills/orchestrate/check.py brief, and put its two lines (VERDICT and HARVEST) into the hand-over message. Evals: with `weval` on PATH, if this fresh session has no enabled `round_id`, probe the same continuation with `weval orchestrate open --session "$OPENCODE_SESSION_ID" --locator "<same unique round identity>"` per `~/Documents/workflow-evals/docs/adapters/orchestrate.md` (disabled → make no eval calls); when enabled, at the actual hand-over register it with `weval orchestrate handover` against that round; never infer it from check.py alone. The ask: $ARGUMENTS
+diff --git a/commands/o-open.md b/commands/o-open.md
+index 20e3fa9..6e8b233 100644
+--- a/commands/o-open.md
++++ b/commands/o-open.md
+@@ -9,4 +9,6 @@ description: open an orchestrate session — inlines core, roster, the machine b
+ 
+ !`cat ~/.config/opencode/skills/orchestrate/declarations/projects/*.md`
+ 
++With `weval` on PATH, always probe at round start: run `weval orchestrate open --session "$OPENCODE_SESSION_ID"` per `~/Documents/workflow-evals/docs/adapters/orchestrate.md` at the round's own existing unique identity path (never a shared brief directory); if disabled, make no further eval calls.
++
+ The task: $ARGUMENTS
+diff --git a/commands/o-reply.md b/commands/o-reply.md
+index e256907..c05a018 100644
+--- a/commands/o-reply.md
++++ b/commands/o-reply.md
+@@ -5,4 +5,4 @@ description: take an orchestrate reply — inlines the reply part (core, reply)
+ 
+ !`cat ~/.config/opencode/skills/orchestrate/declarations/reply.md`
+ 
+-First act: arm the next paste — the reply arrives as a bare paste in its own message (or a reply-file path the owner gives); run the HARVEST command from the hand-over message only when the reply is already pending. $ARGUMENTS
++First act: arm the next paste — the reply arrives as a bare paste in its own message (or a reply-file path the owner gives); run the HARVEST command from the hand-over message only when the reply is already pending. Evals: with `weval` on PATH, if this fresh session has no enabled `round_id`, probe the same continuation with `weval orchestrate open --session "$OPENCODE_SESSION_ID" --locator "<same unique round identity>"` per `~/Documents/workflow-evals/docs/adapters/orchestrate.md` (disabled → no eval calls); when enabled, call `weval orchestrate receive` when the arrival/failure evidence is available and before cleanup, and `weval orchestrate dispose` once acquisition/version and integration decision are terminal (never rerun acquisition). $ARGUMENTS
+diff --git a/declarations/machines/new-mac.md b/declarations/machines/new-mac.md
+index 371121b..42a4bb1 100644
+--- a/declarations/machines/new-mac.md
++++ b/declarations/machines/new-mac.md
+@@ -12,5 +12,6 @@ Keys read at session open: `briefs` (default brief folder; empty: the skill asks
+ - agent-jobs jobs are files: `jobs/open/<name>.md`, never a folder (owner, 2026-12-06).
+ - bytecheck: vendored beside the skill (~/.config/opencode/skills/orchestrate/bytecheck.py + extract-reply.py) — run those copies; byte-check standing answer unset (the skill asks per round)
+ - byte-check: never (owner, 2026-12-12: confirmed off «as usual», second session running)
++- orchestrator round logs (owner, 2026-12-19): `/Users/vasyapym/Documents/vasyapym-Vault/03-4_projects/logs/` — one human-readable Markdown per orchestrate round (naming/contents in that folder's README); weval IDs/boundary receipts, brief/reply paths, integration decisions, gates; orchestrator/owner-side only — the creative model is never told about weval/evals in a brief or reply.
+ - rounds: (unset)
+ - models catalog pages (20 shown of 38, `next:` continues): never conclude a model absent or pick a subagent model ID from one page — page or search first (owner, 2026-12-11)

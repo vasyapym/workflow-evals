@@ -2,6 +2,10 @@
 
 Local companion `weval` for measuring real work in the `orchestrate` and `hunting` workflows. Foundation only: generic durable loop, receipts and history; the skill instructions and workflow-specific adapters are added in later tasks.
 
+## Opt-in skill integration
+
+weval is standalone and is not embedded in the `orchestrate` or `hunting` skills. Add it to a skill only on an explicit request: follow [docs/opt-in-skills.md](docs/opt-in-skills.md).
+
 ## Install / enable
 
 ```sh

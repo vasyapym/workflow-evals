@@ -1,0 +1,44 @@
+diff --git a/SKILL.md b/SKILL.md
+index 9115f33..f9e1824 100644
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -8,6 +8,9 @@ disable-model-invocation: true
+ 
+ Bulk applications (hh/hirify/LinkedIn): adapted cover letter, screening answers, анкеты, forms. Stretch policy surface-scoped (answer-playbook §4): closed machine-scored questions stretch, open surfaces stay true-adjacent or use logged INV facts (presentation-guidelines §10); owner defends interviews; limits §10.
+ 
++## Evals (default off)
++With `weval` on PATH at entry (timed batch: only after its existing backlog file is chosen, before first target) run `weval hunting open --session "$OPENCODE_SESSION_ID" --purpose <apply|dry|follow_up|mixed> [--locator <existing batch file>]`; Disabled: skip eval calls. Enabled: follow `~/Documents/workflow-evals/docs/adapters/hunting.md` — result at every target terminal decision (after existing record/backlog update and sync attempt where applicable, actual statuses even if persistence failed), standalone calls, target/suspend/close, same existing batch file locator each timed entry; include receipt. Evals never change record JSON, ledger/sync; on error mention once, continue.
++
+ ## Read by task — never load all docs up front
+ At start read `profile.md` (owner slots) and `presentation-guidelines.md` (brief, fit gate, claims log, surfaces, limits). Reuse within session; after a pull changing a file re-read only that section. Find sections with `grep -n '^#' <doc>`; read only needed range.
+ - **Scouting / batches**: shortlist from result cards only (title/company/location/meta); open vacancy only for current target, never backups/duplicates/every posting; browser `evaluate` returns sliced fields; cap at batch count + 1–2 backups.
+@@ -22,13 +25,13 @@ At start read `profile.md` (owner slots) and `presentation-guidelines.md` (brief
+ - No retelling/keyword stuffing (owner 2026-12-15): never state a technology's obvious purpose («RabbitMQ использовал в очередях»), mirror both sides of a fact («обмен с 1С:ERP несёт 400 000 артикулов, сайт показывает 40 000»), or present a basic tool as achievement («оптимизировал запросы через MySQL EXPLAIN»). One concrete fact that matters here; omit keyword without natural sentence.
+ 
+ ## Per vacancy
+-1. Load browser skill; must be logged in — login page → stop and queue.
++1. Load browser skill; must be logged in — login page → stop and queue (eval result blocked if enabled).
+ 2. Read vacancy; brief — presentation-guidelines §2.
+-3. Query company ledger; fit gate §5; hard skips → record skip, sync, move on.
++3. Query company ledger; fit gate §5; hard skips → record skip, sync, eval result skip, move on.
+ 4. Résumé — presentation-guidelines §4.
+ 5. «Вопросы и тесты» → answer-playbook.
+ 6. Letter → cover-letter-playbook; submit; verify delivered (network status/record, not just UI toast).
+-7. Record result — presentation-guidelines §3 (`tools/hunting_state.py record`, one JSON object on stdin); then `./sync.sh`.
++7. Record result — presentation-guidelines §3 (`tools/hunting_state.py record`, one JSON object on stdin); then `./sync.sh`; then eval result.
+ 
+ ## After the отклик
+ Анкеты and Google/Яндекс Forms links arrive in hh chat — presentation-guidelines §6; answer via answer-playbook; finish within {{form_sla_hours}}. Before any follow-up for the company, query its ledger rows again.
+@@ -43,10 +46,10 @@ Interview invitations, offers, salary negotiation, test tasks above {{test_task_
+ 
+ ## Backlog (folder `backlog/`)
+ Pending delayed actions (replies, test tasks, follow-ups): one minimal file per item, `YYYY-MM-DD-<slug>.md` with `vacancy/chat`, `action`, `status`. List at start/empty `hunt`; never auto-send; send only on owner command; delete when done.
+-Timed batches (e.g. one отклик per 5-min timer): one batch file in `backlog/` is the only state — header (`status`) and numbered plan lines updated in place (`TODO` → `DONE <time> — letter N, résumé, no captcha; state/records/…`), no separate applied/log section. After each отклик: update file, `./sync.sh`, create one `at` automation `in 5 minutes`; its prompt only names the batch file and next vacancy (e.g. `Continue batch ~/.claude/skills/hunting/backlog/<file>: apply to #N <vacancy id/company> per hunting skill, update the file, ./sync.sh, then set the next 5-min timer.`). No plans, drafts or skill instructions in prompt. On fire: `./sync.sh`, read file, apply next TODO, update, repeat. Delete file when DONE. Pause timer while editing docs; resume after.
++Timed batches (e.g. one отклик per 5-min timer): one batch file in `backlog/` is the only state — header (`status`) and numbered plan lines updated in place (`TODO` → `DONE <time> — letter N, résumé, no captcha; state/records/…`), no separate applied/log section. Choose the batch file before the first target and before the one enabled eval open with its path; each timer firing passes that same existing batch file path to eval entry. After each отклик: update file, `./sync.sh`, create one `at` automation `in 5 minutes`; its prompt only names the batch file and next vacancy (e.g. `Continue batch ~/.claude/skills/hunting/backlog/<file>: apply to #N <vacancy id/company> per hunting skill, update the file, ./sync.sh, then set the next 5-min timer.`). No plans, drafts or skill instructions in prompt. On fire: `./sync.sh`, read file, apply next TODO, update, repeat. Delete file when DONE. Pause timer while editing docs; resume after.
+ 
+ ## Mirror
+-Home: github.com/vasyapym/hunting — one checkout `~/Documents/hunting`; harness paths under `~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode/skills` are symlinks to it, never a second clone (stale reads/stray symlink). Ignore vault snapshot `vasyapym-Vault/.../hunting-2026-12-16/repo`. Run `./sync.sh` before a batch (reload changed docs), after each vacancy cycle and at session end (commits/pushes). Never finish unsynced; `.sync-error` → read `~/Library/Logs/hunting-sync.log`, fix, report; do not continue diverged. `sync.sh` warns past doc budget — trim/dedupe.
++Home: github.com/vasyapym/hunting — one checkout `~/Documents/hunting`; harness paths under `~/.claude/skills`, `~/.agents/skills`, `~/.config/opencode/skills` are symlinks to it, never a second clone (stale reads/stray symlink). Ignore vault snapshot `vasyapym-Vault/.../hunting-2026-12-16/repo`. Run `./sync.sh` before a batch (reload changed docs), after each vacancy cycle and at session end (commits/pushes). Never finish unsynced; `.sync-error` → read `~/Library/Logs/hunting-sync.log`, fix, report; do not continue diverged. `sync.sh` warns past doc budget — trim/dedupe. Sync failure does not suppress terminal eval result/close.
+ 
+ ## Invocation
+ `hunt <vacancy URLs or search URL> [count]` — process in order; `--dry` drafts everything and submits nothing. Letter slots ({{T}}, {{why_me}}, {{stack_line}}, {{proof_line}}, {{optional_line}}, {{github_stack}}, {{cta}}) compute per vacancy from brief — not stored in profile.md.
