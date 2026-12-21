@@ -83,99 +83,97 @@ class HistoryViewTests(unittest.TestCase):
     def test_orchestrate_friction_and_compare(self) -> None:
         self.run_json("enable", "orchestrate")
         (self.round_dir / "replies").mkdir(exist_ok=True)
-        brief = self.round_dir / "1-brief.md"
-        brief.write_text("brief")
-        (self.round_dir / "replies" / "1-brief.md.profile.json").write_text(json.dumps({
-            "required_lines": [], "terminal_line": "COMPLETE", "version": 1,
-        }))
+        counter = 0
 
-        def make_reply(stem: str, valid: bool = True):
+        def brief(name: str) -> Path:
+            p = self.round_dir / name
+            p.write_text("brief")
+            (self.round_dir / "replies" / (name + ".profile.json")).write_text(json.dumps({
+                "required_lines": [], "terminal_line": "COMPLETE", "version": 1,
+            }))
+            return p
+
+        def make_reply(stem: str, valid: bool = True, mode: str = "profile"):
             reply = self.round_dir / "replies" / f"{stem}.md"
             reply.write_text("COMPLETE\n" if valid else "damaged")
             receipt = self.round_dir / "replies" / f"{stem}.md.source.json"
             receipt.write_text(json.dumps({
-                "schema": 1, "mode": "profile",
+                "schema": 1, "mode": mode,
                 "sha256": hashlib.sha256(reply.read_bytes()).hexdigest(),
+                "message_id": f"msg-{stem}",
                 "message_time": "2026-12-19T10:00:00Z",
+                "checks": {
+                    "required_lines": [{
+                        "index": 0, "matches": 1 if valid else 0, "pass": valid,
+                    }],
+                    "terminal_line": {"pass": valid},
+                },
             }))
             return reply, receipt
 
-        def make_round(results: list[tuple[str, str]]) -> dict:
+        def make_round(results: list[str]) -> dict:
+            nonlocal counter
+            counter += 1
             rid = self.run_json(
                 "orchestrate", "open", "--session", "s1", "--kind", "design", "--gates", "none",
-                "--locator", str(self.round_dir),
+                "--locator", str(self.round_dir / f"round-{counter}"),
             )["round_id"]
-            for i, (mode, disposition) in enumerate(results):
-                b = brief if i == 0 else self.round_dir / f"{i+1}-brief.md"
-                if i > 0:
-                    b.write_text("brief")
-                    (self.round_dir / "replies" / f"{b.name}.profile.json").write_text(json.dumps({
-                        "required_lines": [], "terminal_line": "COMPLETE", "version": 1,
-                    }))
+            for i, mode in enumerate(results):
+                b = brief(f"{counter}-{i}-brief.md")
                 d = self.run_json(
                     "orchestrate", "handover", "--round", rid, "--session", "s1",
                     "--brief", str(b), "--key", f"h-{rid}-{i}",
                 )["delivery_id"]
                 if mode == "recovered":
-                    cap_r, cap_s = make_reply(f"cap-{rid}-{i}", valid=False)
-                    cap_s_obj = json.loads(cap_s.read_text())
-                    cap_s_obj["mode"] = "capture-only"
-                    cap_s.write_text(json.dumps(cap_s_obj))
+                    rep_r, _ = make_reply(f"rep-{rid}-{i}", valid=True, mode="capture-only+marker-restored")
                     self.run_json(
-                        "orchestrate", "receive", "--delivery", d, "--session", "s1",
-                        "--file", str(cap_r), "--receipt", str(cap_s),
-                        "--acquisition", "capture_only", "--contract", "not_satisfied",
-                    )
-                    rep_r, rep_s = make_reply(f"rep-{rid}-{i}")
-                    self.run_json(
-                        "orchestrate", "receive", "--delivery", d, "--session", "s1",
-                        "--file", str(rep_r), "--receipt", str(rep_s),
-                        "--acquisition", "acquired", "--contract", "satisfied",
-                        "--recovery", "marker_restore", "--authority", "accepted",
+                        "orchestrate", "resolve", "--delivery", d, "--session", "s1",
+                        "--file", str(rep_r), "--stage", "first",
                     )
                 elif mode == "lost":
                     self.run_json(
-                        "orchestrate", "receive", "--delivery", d, "--session", "s1",
-                        "--arrival", "none", "--acquisition", "failed",
+                        "orchestrate", "resolve", "--delivery", d, "--session", "s1", "--end", "lost",
                     )
                 else:
-                    rep_r, rep_s = make_reply(f"ok-{rid}-{i}")
+                    rep_r, _ = make_reply(f"ok-{rid}-{i}", valid=True)
                     self.run_json(
-                        "orchestrate", "receive", "--delivery", d, "--session", "s1",
-                        "--file", str(rep_r), "--receipt", str(rep_s),
-                        "--contract", "satisfied",
+                        "orchestrate", "resolve", "--delivery", d, "--session", "s1",
+                        "--file", str(rep_r), "--stage", "first",
                     )
-                self.run_json(
-                    "orchestrate", "dispose", "--delivery", d, "--session", "s1",
-                    "--disposition", disposition,
-                )
             return self.run_json(
                 "orchestrate", "close", "--round", rid, "--session", "s1",
                 "--outcome", "delivered", "--gate-result", "passed",
             )["receipt"]
 
         time.sleep(0.01)
-        r1 = make_round([("recovered", "used_as_is"), ("lost", "not_used")])
+        r1 = make_round(["recovered", "lost"])
         time.sleep(0.01)
-        r2 = make_round([("ok", "used_with_changes"), ("recovered", "used_as_is")])
+        r2 = make_round(["clean", "recovered"])
         fr = self.run_json("friction", "--workflow", "orchestrate")
         causes = {c["cause"]: c for c in fr["causes"]}
         self.assertEqual(causes["marker_restore"]["affected_units"], 2)
         self.assertEqual(causes["marker_restore"]["distinct_parents"], 2)
-        self.assertEqual(causes["lost_delivery"]["affected_units"], 1)
+        self.assertEqual(causes["marker_restore"]["incidents"], 2)
         self.assertEqual(fr["population"]["units"], 4)
+        self.assertEqual(fr["population"]["parents"], 2)
+        outcomes = {o["outcome"]: o for o in fr["outcomes"]}
+        self.assertEqual(outcomes["lost"]["affected_units"], 1)
+        self.assertNotIn("lost_delivery", causes)
         cmp = self.run_json(
             "compare", "--workflow", "orchestrate", "--purpose", "design",
             "--boundary", r2["closed_at"], "--expectation", "fewer lost deliveries",
-            "--counter-metric", "clean",
+            "--counter-metric", "by_outcome.clean",
         )
         self.assertEqual(cmp["before"]["sample_size"], 1)
         self.assertEqual(cmp["after"]["sample_size"], 1)
         self.assertEqual(cmp["before"]["usable"], 1)
         self.assertEqual(cmp["after"]["usable"], 2)
-        self.assertEqual(cmp["countermeasure"], {"metric": "clean", "before": 0, "after": 1})
+        self.assertEqual(cmp["before"]["handed_over"], 2)
+        self.assertEqual(cmp["after"]["handed_over"], 2)
+        self.assertEqual(cmp["countermeasure"], {"metric": "by_outcome.clean", "before": 0, "after": 1})
         self.assertIn("no significance", cmp["note"])
         self.assertIn("usable_rate_of_handed_over", cmp["definitions"])
+        self.assertNotIn("usable_rate_of_resolved", cmp["definitions"])
         human = self.run_cli("compare", "--workflow", "orchestrate", "--boundary", r2["closed_at"])
         self.assertEqual(human.returncode, 0)
         self.assertIn("before (n=1)", human.stdout)

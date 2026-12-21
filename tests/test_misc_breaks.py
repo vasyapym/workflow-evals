@@ -205,17 +205,19 @@ class MiscBreakTests(unittest.TestCase):
             "orchestrate", "handover", "--round", rid, "--session", "s1", "--brief", str(brief), "--key", "h-bin",
         )
         self.assertFalse(h["profile_present"])
-        # non-UTF-8 saved reply does not crash receive or block business file
+        # non-UTF-8 saved reply does not crash resolve or block the business file
         profile.write_text(json.dumps({"required_lines": [], "terminal_line": "COMPLETE", "version": 1}))
         reply = self.round_dir / "replies" / "1-reply.md"
         reply.write_bytes(b"\xff\xfe\x00not utf8")
         res = self.run_json(
-            "orchestrate", "receive", "--delivery", h["delivery_id"], "--session", "s1",
-            "--file", str(reply), "--arrival", "owner_file", "--recovery", "none", "--authority", "accepted",
+            "orchestrate", "resolve", "--delivery", h["delivery_id"], "--session", "s1",
+            "--file", str(reply), "--route", "owner_file", "--stage", "first",
         )
-        self.assertTrue(res["observation"]["file_present"])
-        self.assertEqual(res["observation"]["contract"], "unknown")
-        self.assertNotIn(res["delivery_outcome_so_far"], ("clean", "recovered"))
+        ev = res["receipt"]["evidence"][0]
+        self.assertEqual(ev["contract"], "unknown")
+        self.assertEqual(res["acquisition_outcome"], "unresolved")
+        self.assertIsNone(res["receipt"]["usable"])
+        self.assertIn("insufficient_evidence", json.dumps(self.run_json("report", h["delivery_id"])))
         # non-UTF-8 ledger causes locally unavailable verification, not a crash
         self.run_json("enable", "hunting")
         run = self.run_json("hunting", "open", "--session", "s1", "--purpose", "apply")["run_id"]
@@ -255,7 +257,11 @@ class MiscBreakTests(unittest.TestCase):
         # race simulation: continuation disappears between resolution and transaction
         module = load_weval_module()
         old_resolve = module.resolve_activation
+        saved_env = {key: os.environ.get(key) for key in ("WEVAL_CONFIG", "WEVAL_DATA_DIR", "WEVAL_OPENCODE_DB")}
         try:
+            os.environ["WEVAL_CONFIG"] = str(self.dir / "missing-config.toml")
+            os.environ["WEVAL_DATA_DIR"] = self.env["WEVAL_DATA_DIR"]
+            os.environ["WEVAL_OPENCODE_DB"] = self.env["WEVAL_OPENCODE_DB"]
             module.resolve_activation = lambda workflow, on, off, loc: (True, "live_continuation")
             hunt_args = argparse.Namespace(
                 session="s9", purpose="apply", locator=None, key=None, on=False, off=False,
@@ -273,6 +279,11 @@ class MiscBreakTests(unittest.TestCase):
             self.assertEqual(out_o["reason"], "default_off")
         finally:
             module.resolve_activation = old_resolve
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
         # no live units were created by the vanished continuation
         items = self.run_json("open-items")["items"]
         self.assertEqual(items, before_items)

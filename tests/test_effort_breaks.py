@@ -154,11 +154,10 @@ class EffortBreakTests(unittest.TestCase):
         reply = round_dir / "replies" / "1-reply.md"
         reply.write_text("COMPLETE\n")
         r = self.run_json(
-            "orchestrate", "receive", "--delivery", d, "--session", "s1",
-            "--file", str(reply), "--arrival", "owner_file", "--recovery", "none", "--authority", "accepted",
+            "orchestrate", "resolve", "--delivery", d, "--session", "s1",
+            "--file", str(reply), "--route", "owner_file", "--stage", "first",
         )
-        self.assertEqual(r["delivery_outcome_so_far"], "clean")
-        self.run_json("orchestrate", "dispose", "--delivery", d, "--session", "s1", "--disposition", "used_as_is")
+        self.assertEqual(r["acquisition_outcome"], "clean")
         sus = self.run_json("orchestrate", "suspend", "--round", rid, "--session", "s1")
         self.assertTrue(sus["slice_captured"])
         # resume in s2 with no captured open boundary (no open tool in db for s2)
@@ -175,10 +174,13 @@ class EffortBreakTests(unittest.TestCase):
         self.assertEqual(effort["expected_slices"], 2)
         self.assertEqual(effort["missing_slices"], 1)
         self.assertEqual(effort["coverage"], "partial")
+        self.assertEqual(effort["scope"], "direct_sessions")
         measures = closed["receipt"]["measures"]
-        self.assertIsNotNone(measures["contributing_deliveries"])
-        self.assertIsNone(measures["business_tools_per_contributing_delivery"])
-        self.assertIsNone(measures["agent_active_s_per_contributing_delivery"])
+        self.assertEqual(measures["handed_over"], 1)
+        self.assertEqual(measures["by_outcome"]["clean"], 1)
+        self.assertNotIn("contributing_deliveries", measures)
+        self.assertNotIn("business_tools_per_contributing_delivery", measures)
+        self.assertNotIn("agent_active_s_per_contributing_delivery", measures)
 
     def test_missing_middle_and_first_slices_and_unavailable_preserved(self) -> None:
         # first invocation suspend missing anchors, second closes successfully -> missing boundary exposed

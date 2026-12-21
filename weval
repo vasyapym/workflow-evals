@@ -330,17 +330,24 @@ def pending_deliveries(con: sqlite3.Connection, round_id: str) -> list[dict]:
     for child in children_of(con, round_id):
         if child.get("kind") != "delivery" or child["status"] not in ("open", "suspended"):
             continue
-        out.append(
-            {
-                "delivery_id": child["unit_id"],
-                "status": child["status"],
-                "purpose": child.get("purpose"),
-                "role": child.get("role"),
-                "model": child.get("model"),
-                "channel": child.get("channel"),
-                "brief_name": child.get("brief_name"),
-            }
-        )
+        entry = {
+            "delivery_id": child["unit_id"],
+            "status": child["status"],
+            "purpose": child.get("purpose"),
+            "channel": child.get("channel"),
+            "brief_name": child.get("brief_name"),
+        }
+        records = delivery_evidence_records(con, child["unit_id"])
+        evidence = [record_payload(record) for record in records]
+        if evidence:
+            projection = project_delivery_v2(evidence, selected_observation_id=None, terminal_end=None)
+            first_obs = next((e["observation_id"] for e in evidence if e.get("stage") == "first"), None)
+            if first_obs:
+                entry["first_observation_id"] = first_obs
+            if projection["first_usable"] and projection["first_usable"].get("observation_id"):
+                entry["first_usable_observation_id"] = projection["first_usable"]["observation_id"]
+            entry["latest_observation_id"] = evidence[-1]["observation_id"]
+        out.append(entry)
     return out
 
 
@@ -452,6 +459,7 @@ def project_unit(con: sqlite3.Connection, unit_id: str) -> dict | None:
         "model": op.get("model"),
         "channel": op.get("channel"),
         "profile_snapshot": op.get("profile_snapshot"),
+        "definition_version": op.get("definition_version"),
         "gates": op.get("gates"),
         "locator_key": op.get("locator_key"),
         "opened_at": open_row["observed_at"],
@@ -672,7 +680,14 @@ def aggregate_effort(
     rows = con.execute(
         "SELECT summary FROM execution_facts WHERE unit_id = ? ORDER BY id", (unit_id,)
     ).fetchall()
-    reports = [json.loads(r["summary"]) for r in rows]
+    reports = []
+    for r in rows:
+        try:
+            report_obj = json.loads(r["summary"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(report_obj, dict):
+            reports.append(report_obj)
     if current_fact:
         reports = [current_fact["summary"]] + reports
     expected_events, _captured_events, _missing_events = invocation_slice_counts(
@@ -1075,6 +1090,7 @@ def close_unit(
     fact_override: dict | None = None,
     key_override: str | None = None,
     receipt_extra: dict | None = None,
+    close_payload_extra: dict | None = None,
 ) -> dict:
     unit = project_unit(con, unit_id)
     if unit is None:
@@ -1124,6 +1140,14 @@ def close_unit(
         operation_key=f"{key}#resolve",
         payload={"outcome": outcome, "facts": facts or {}},
     )
+    close_payload = {
+        "status": closed_status,
+        "outcome": outcome,
+        "facts": facts or {},
+        "receipt": receipt,
+    }
+    if close_payload_extra:
+        close_payload.update(close_payload_extra)
     insert_event(
         con,
         unit_id=unit_id,
@@ -1134,12 +1158,7 @@ def close_unit(
         observed_at=observed_at,
         source="weval",
         operation_key=f"{key}#close",
-        payload={
-            "status": closed_status,
-            "outcome": outcome,
-            "facts": facts or {},
-            "receipt": receipt,
-        },
+        payload=close_payload,
     )
     con.execute(
         "UPDATE bindings SET active = 0, released_at = ? WHERE unit_id = ? AND active = 1",
@@ -1263,8 +1282,85 @@ def cmd_report(args: argparse.Namespace) -> dict:
         if unit is None:
             raise WevalError(f"unit not found: {args.unit}")
         if unit.get("receipt"):
-            return {"enabled": True, "view": "close_snapshot", "unit_id": unit["unit_id"], "receipt": unit["receipt"]}
-        return {
+            receipt = unit["receipt"]
+            result = {
+                "enabled": True,
+                "view": "close_snapshot",
+                "unit_id": unit["unit_id"],
+                "receipt": receipt,
+            }
+            if unit["workflow"] == "orchestrate":
+                if receipt.get("definition_version") != ORCH_DEF_V2:
+                    result["legacy"] = True
+                    result["warning"] = LEGACY_ORCH_WARNING
+                    return result
+                result["definition_version"] = ORCH_DEF_V2
+                if (
+                    unit["kind"] == "round"
+                    and (receipt.get("effort") or {}).get("provisional")
+                    and getattr(args, "opencode_db", None)
+                ):
+                    refreshed = refresh_effort_v2(con, unit["unit_id"], receipt, args.opencode_db)
+                    if refreshed is not None:
+                        result["effort_refresh"] = refreshed
+            return result
+        if (
+            unit["workflow"] == "orchestrate"
+            and unit["kind"] == "delivery"
+            and unit.get("definition_version") == ORCH_DEF_V2
+        ):
+            records = delivery_evidence_records(con, unit["unit_id"])
+            evidence = [record_payload(record) for record in records]
+            projection = project_delivery_v2(evidence, selected_observation_id=None, terminal_end=None)
+            delivery = dict(projection)
+            delivery["delivery_id"] = unit["unit_id"]
+            delivery["purpose"] = unit.get("purpose")
+            delivery["handed_over_at"] = unit.get("opened_at")
+            parent = project_unit(con, unit["parent_id"]) if unit.get("parent_id") else None
+            if parent and parent["status"] in ("closed", "abandoned"):
+                max_seq = con.execute(
+                    "SELECT MAX(seq) FROM events WHERE unit_id = ? AND kind = 'close'",
+                    (parent["unit_id"],),
+                ).fetchone()[0]
+                records = delivery_evidence_records(con, unit["unit_id"], max_seq=max_seq)
+                evidence = [record_payload(record) for record in records]
+                projection = project_delivery_v2(evidence, selected_observation_id=None, terminal_end=None)
+                delivery = dict(projection)
+                delivery["delivery_id"] = unit["unit_id"]
+                delivery["purpose"] = unit.get("purpose")
+                delivery["handed_over_at"] = unit.get("opened_at")
+                return {
+                    "enabled": True,
+                    "view": "as_of_parent_close",
+                    "as_of_parent_close": True,
+                    "unit_id": unit["unit_id"],
+                    "parent_id": parent["unit_id"],
+                    "parent_closed_at": parent.get("closed_at"),
+                    "definition_version": ORCH_DEF_V2,
+                    "delivery": delivery,
+                }
+            return {
+                "enabled": True,
+                "view": "live",
+                "definition_version": ORCH_DEF_V2,
+                "unit": {
+                    key: unit[key]
+                    for key in (
+                        "unit_id",
+                        "workflow",
+                        "kind",
+                        "purpose",
+                        "brief_name",
+                        "status",
+                        "outcome",
+                        "opened_at",
+                        "last_activity",
+                        "event_count",
+                    )
+                },
+                "delivery": delivery,
+            }
+        live_result = {
             "enabled": True,
             "view": "live",
             "unit": {
@@ -1282,6 +1378,14 @@ def cmd_report(args: argparse.Namespace) -> dict:
                 )
             },
         }
+        if (
+            unit["workflow"] == "orchestrate"
+            and unit["kind"] == "round"
+            and unit.get("definition_version") == ORCH_DEF_V2
+        ):
+            live_result["definition_version"] = ORCH_DEF_V2
+            live_result["pending_deliveries"] = pending_deliveries(con, unit["unit_id"])
+        return live_result
     finally:
         con.close()
 
@@ -1323,26 +1427,33 @@ def cmd_open_items(args: argparse.Namespace) -> dict:
         items = []
         for unit_id in ids:
             unit = project_unit(con, unit_id)
-            if unit and unit["status"] in ("open", "suspended"):
-                items.append(
-                    {
-                        key: unit[key]
-                        for key in (
-                            "unit_id",
-                            "workflow",
-                            "kind",
-                            "purpose",
-                            "parent_id",
-                            "status",
-                            "opened_at",
-                            "last_activity",
-                        )
-                    }
+            if not unit or unit["status"] not in ("open", "suspended"):
+                continue
+            parent_id = unit.get("parent_id")
+            if parent_id:
+                parent = project_unit(con, parent_id)
+                if parent and parent["status"] in ("closed", "abandoned"):
+                    # Unresolved child of a closed parent is historical, not live work.
+                    continue
+            item = {
+                key: unit[key]
+                for key in (
+                    "unit_id",
+                    "workflow",
+                    "kind",
+                    "purpose",
+                    "parent_id",
+                    "status",
+                    "opened_at",
+                    "last_activity",
                 )
+            }
+            if unit.get("brief_name"):
+                item["brief_name"] = unit.get("brief_name")
+            items.append(item)
         return {"enabled": True, "items": items}
     finally:
         con.close()
-
 
 # ---------- hunting vertical slice ----------
 
@@ -2058,24 +2169,40 @@ def cmd_hunting(args: argparse.Namespace) -> dict:
 
 # ---------- orchestrate vertical slice ----------
 
+ORCH_DEF_V2 = "orchestrate/2"
+ORCH_COLLECTOR_V2 = "weval/orchestrate-2"
 ORCH_KINDS = ("design", "implementation", "investigation", "review", "other")
 ORCH_GATES = ("required", "none")
-ARRIVALS = ("paste", "owner_file", "other", "none")
 ACQUISITIONS = ("acquired", "capture_only", "failed", "degraded", "unknown")
 CONTRACTS = ("satisfied", "not_satisfied", "not_applicable", "unknown")
-RECOVERIES = ("none", "acquisition_retry", "marker_restore", "collapse_restore", "truncation_replace", "other", "unknown")
-AUTHORITIES = ("accepted", "candidate", "superseded", "unknown")
-DISPOSITIONS = ("used_as_is", "used_with_changes", "part_used", "not_used", "undecided")
+ORCH_STAGES = ("first", "retry", "refinement", "unknown")
+ORCH_ROUTES = ("paste", "owner_file", "rebuilt", "other", "unknown")
+REPAIR_CAUSES = ("marker_restore", "collapse_restore", "truncation_replace", "acquisition_retry", "other", "unknown")
+ORCH_ENDS = ("lost", "withdrawn")
 ORCH_OUTCOMES = ("delivered", "partial", "blocked", "abandoned", "unknown")
 GATE_RESULTS = ("passed", "failed", "not_run", "waived", "not_applicable", "unknown")
+OUTCOME_PARTITION = ("clean", "recovered", "usable_unknown", "partial", "lost", "unresolved", "withdrawn")
+
+ORCH_CAUSE_LABELS = {
+    "marker_restore": "Marker restoration",
+    "collapse_restore": "Collapse restoration",
+    "truncation_replace": "Truncation replacement",
+    "acquisition_retry": "Acquisition retry",
+    "other": "Other documented mechanism",
+    "unknown_mechanism": "Documented repair, mechanism unknown",
+}
 
 
-def snapshot_profile(brief_path: Path) -> dict:
-    profile = brief_path.parent / "replies" / (brief_path.name + ".profile.json")
+def snapshot_profile(brief_path: Path, profile_path: str | None = None) -> dict:
+    if profile_path:
+        profile = Path(profile_path).expanduser()
+    else:
+        profile = brief_path.parent / "replies" / (brief_path.name + ".profile.json")
     if not profile.is_file():
         return {"present": False}
     try:
-        obj = json.loads(profile.read_text(encoding="utf-8"))
+        raw = profile.read_bytes()
+        obj = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return {"present": False, "error": "unreadable"}
     if not isinstance(obj, dict):
@@ -2084,12 +2211,41 @@ def snapshot_profile(brief_path: Path) -> dict:
     terminal = obj.get("terminal_line")
     if not isinstance(required, list) or not all(isinstance(x, str) for x in required) or not isinstance(terminal, str):
         return {"present": False, "error": "invalid"}
+    forbidden = obj.get("forbidden_lines", [])
+    if forbidden is None:
+        forbidden = []
+    if not isinstance(forbidden, list) or not all(isinstance(x, str) for x in forbidden):
+        return {"present": False, "error": "invalid"}
+    line_counts = obj.get("line_counts", [])
+    if line_counts is None:
+        line_counts = []
+    if not isinstance(line_counts, list):
+        return {"present": False, "error": "invalid"}
+    clean_counts = []
+    for item in line_counts:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("pattern"), str)
+            or not isinstance(item.get("exact"), int)
+            or isinstance(item.get("exact"), bool)
+            or item.get("exact", -1) < 0
+        ):
+            return {"present": False, "error": "invalid"}
+        clean_counts.append({"pattern": item["pattern"], "exact": item["exact"]})
     return {
         "present": True,
         "required_lines": list(required),
         "terminal_line": terminal,
+        "forbidden_lines": list(forbidden),
+        "line_counts": clean_counts,
         "version": obj.get("version"),
+        "profile_sha256": hashlib.sha256(raw).hexdigest(),
     }
+
+
+def physical_lines(text: str) -> list[str]:
+    lines = text.split("\n")
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def check_reply_against_profile(file_path: Path, snapshot: dict | None) -> dict | None:
@@ -2099,16 +2255,37 @@ def check_reply_against_profile(file_path: Path, snapshot: dict | None) -> dict 
         text = file_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    lines = text.splitlines()
+    lines = physical_lines(text)
     required = snapshot.get("required_lines", [])
     passed = sum(1 for line in required if line in lines)
     terminal = snapshot.get("terminal_line")
     nonempty = [line for line in lines if line.strip()]
-    terminal_pass = bool(nonempty) and nonempty[-1] == terminal
+    terminal_pass = (bool(nonempty) and nonempty[-1] == terminal) if terminal else True
+    forbidden = snapshot.get("forbidden_lines", [])
+    forbidden_passed = sum(1 for line in forbidden if line not in lines)
+    line_count_results = []
+    line_counts_passed = 0
+    for idx, item in enumerate(snapshot.get("line_counts", [])):
+        pattern = item.get("pattern", "")
+        exact = item.get("exact", 0)
+        try:
+            observed = sum(1 for line in lines if re.fullmatch(pattern, line) is not None)
+            ok = observed == exact
+        except re.error:
+            observed = None
+            ok = False
+        if ok:
+            line_counts_passed += 1
+        line_count_results.append({"index": idx, "pass": ok, "observed": observed, "exact": exact})
     return {
         "required_total": len(required),
         "required_passed": passed,
         "terminal_pass": terminal_pass,
+        "forbidden_total": len(forbidden),
+        "forbidden_passed": forbidden_passed,
+        "line_counts": line_count_results,
+        "line_counts_total": len(line_count_results),
+        "line_counts_passed": line_counts_passed,
         "source": "profile_snapshot",
     }
 
@@ -2127,6 +2304,10 @@ def checks_from_receipt(receipt: dict | None, snapshot: dict | None = None) -> d
         snap_req = snapshot.get("required_lines")
         if isinstance(snap_req, list) and len(req) != len(snap_req):
             return None
+        snap_sha = snapshot.get("profile_sha256")
+        receipt_sha = receipt.get("profile_sha256")
+        if isinstance(snap_sha, str) and isinstance(receipt_sha, str) and receipt_sha and snap_sha != receipt_sha:
+            return None
     req_passed = 0
     for item in req:
         if not isinstance(item, dict) or not isinstance(item.get("pass"), bool):
@@ -2135,12 +2316,77 @@ def checks_from_receipt(receipt: dict | None, snapshot: dict | None = None) -> d
             req_passed += 1
     if not isinstance(terminal, dict) or not isinstance(terminal.get("pass"), bool):
         return None
+    forbidden = checks.get("forbidden_lines", [])
+    if forbidden is None:
+        forbidden = []
+    if not isinstance(forbidden, list):
+        return None
+    snap_forbidden = (snapshot or {}).get("forbidden_lines", []) if snapshot and snapshot.get("present") else []
+    if snap_forbidden and len(forbidden) != len(snap_forbidden):
+        return None
+    forbidden_passed = 0
+    for item in forbidden:
+        if not isinstance(item, dict) or not isinstance(item.get("pass"), bool):
+            return None
+        if item.get("pass") is True:
+            forbidden_passed += 1
+    line_counts = checks.get("line_counts", [])
+    if line_counts is None:
+        line_counts = []
+    if not isinstance(line_counts, list):
+        return None
+    snap_counts = (snapshot or {}).get("line_counts", []) if snapshot and snapshot.get("present") else []
+    if snap_counts and len(line_counts) != len(snap_counts):
+        return None
+    line_count_results = []
+    line_counts_passed = 0
+    for idx, item in enumerate(line_counts):
+        if not isinstance(item, dict) or not isinstance(item.get("pass"), bool):
+            return None
+        observed = item.get("matches") if isinstance(item.get("matches"), int) else item.get("count")
+        exact = snap_counts[idx]["exact"] if idx < len(snap_counts) else item.get("exact")
+        if item.get("pass") is True:
+            line_counts_passed += 1
+        line_count_results.append({
+            "index": idx,
+            "pass": item.get("pass"),
+            "observed": observed if isinstance(observed, int) and not isinstance(observed, bool) else None,
+            "exact": exact if isinstance(exact, int) and not isinstance(exact, bool) else None,
+        })
     return {
         "required_total": len(req),
         "required_passed": req_passed,
         "terminal_pass": terminal.get("pass"),
+        "forbidden_total": len(forbidden),
+        "forbidden_passed": forbidden_passed,
+        "line_counts": line_count_results,
+        "line_counts_total": len(line_count_results),
+        "line_counts_passed": line_counts_passed,
         "source": "source_json_checks",
     }
+
+
+def compact_checks(checks: dict | None) -> dict | None:
+    if checks is None:
+        return None
+    out = {
+        "source": checks.get("source"),
+        "required_total": checks.get("required_total"),
+        "required_passed": checks.get("required_passed"),
+        "terminal_pass": checks.get("terminal_pass"),
+        "forbidden_total": checks.get("forbidden_total", 0),
+        "forbidden_passed": checks.get("forbidden_passed", 0),
+        "line_counts": [
+            {
+                "index": item.get("index"),
+                "pass": item.get("pass"),
+                **({"observed": item["observed"]} if item.get("observed") is not None else {}),
+                **({"exact": item["exact"]} if item.get("exact") is not None else {}),
+            }
+            for item in (checks.get("line_counts") or [])
+        ],
+    }
+    return out
 
 
 def contract_from_checks(checks: dict | None) -> str:
@@ -2151,9 +2397,13 @@ def contract_from_checks(checks: dict | None) -> str:
     terminal_pass = checks.get("terminal_pass")
     if total is None or passed is None or terminal_pass is None:
         return "unknown"
-    if passed == total and terminal_pass is True:
+    forbidden_total = checks.get("forbidden_total", 0)
+    forbidden_passed = checks.get("forbidden_passed", 0)
+    line_counts = checks.get("line_counts") or []
+    any_line_fail = any(item.get("pass") is not True for item in line_counts)
+    if passed == total and terminal_pass is True and forbidden_passed == forbidden_total and not any_line_fail:
         return "satisfied"
-    if terminal_pass is False or passed < total:
+    if terminal_pass is False or passed < total or forbidden_passed < forbidden_total or any_line_fail:
         return "not_satisfied"
     return "unknown"
 
@@ -2180,109 +2430,903 @@ def sha256_file(path: Path) -> str | None:
         return None
 
 
-def delivery_observation_records(con: sqlite3.Connection, delivery_id: str) -> list[dict]:
-    rows = con.execute(
-        "SELECT seq, event_id, payload FROM events WHERE unit_id = ? AND kind = 'receive' ORDER BY seq",
-        (delivery_id,),
-    ).fetchall()
+def classify_receipt_mode(receipt: dict) -> str:
+    mode = receipt.get("mode")
+    if not isinstance(mode, str) or not mode:
+        return "unsupported"
+    ml = mode.lower()
+    if ml == "profile":
+        return "profile"
+    if ml == "refinement-diff-applied":
+        return "refinement"
+    if ml == "capture-only":
+        return "restored_capture_only" if receipt.get("restored") is True else "capture_only"
+    if ml.startswith("capture-only+"):
+        tokens = [t for t in ml[len("capture-only+"):].split("+") if t]
+        allowed = {"marker-restored", "collapse-restored", "truncation-replaced", "truncation-replace", "restored"}
+        if tokens and all(t in allowed for t in tokens):
+            return "restored_capture_only"
+        return "unsupported"
+    if ml in ("marker-restored", "collapse-restored", "truncation-replaced", "truncation-replace"):
+        return "restored_capture_only"
+    return "unsupported"
+
+
+def parse_structured_cause(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    norm = value.strip().lower().replace("-", "_").replace(" ", "_")
+    mapping = {
+        "marker_restore": "marker_restore",
+        "marker_restored": "marker_restore",
+        "marker": "marker_restore",
+        "collapse_restore": "collapse_restore",
+        "collapse_restored": "collapse_restore",
+        "collapse": "collapse_restore",
+        "truncation_replace": "truncation_replace",
+        "truncation_replaced": "truncation_replace",
+        "truncation": "truncation_replace",
+        "acquisition_retry": "acquisition_retry",
+        "acquisition_retried": "acquisition_retry",
+        "other": "other",
+        "unknown": "unknown",
+    }
+    return mapping.get(norm)
+
+
+def receipt_restoration_evidence(receipt: dict, variant: str, mode_l: str) -> tuple[bool, list[str]]:
+    causes: list[str] = []
+    restored = False
+    if variant == "restored_capture_only":
+        restored = True
+    if receipt.get("restored") is True:
+        restored = True
+    tokens = [t for t in mode_l.replace("capture-only+", "").split("+") if t]
+    for token in tokens:
+        if token in ("marker-restored", "marker-restored", "marker_restore"):
+            causes.append("marker_restore")
+        elif token in ("collapse-restored", "collapse_restore"):
+            causes.append("collapse_restore")
+        elif token in ("truncation-replaced", "truncation-replace", "truncation_replace"):
+            causes.append("truncation_replace")
+        elif token == "restored":
+            restored = True
+    sites = receipt.get("restore_sites")
+    if isinstance(sites, int) and not isinstance(sites, bool) and sites > 0:
+        restored = True
+    transport = receipt.get("transport_repairs")
+    if isinstance(transport, list) and transport:
+        restored = True
+        for entry in transport:
+            value = entry
+            if isinstance(entry, dict):
+                value = None
+                for key in ("cause", "mechanism", "kind", "operation", "type", "repair"):
+                    if isinstance(entry.get(key), str):
+                        value = entry.get(key)
+                        break
+            cause = parse_structured_cause(value)
+            if cause and cause != "unknown":
+                causes.append(cause)
+            elif cause == "unknown":
+                restored = True
+    return restored, sorted(set(causes))
+
+
+def parse_repair_flags(flags: list[str] | None) -> tuple[bool, list[str]]:
+    if not flags:
+        return False, []
+    named: set[str] = set()
+    for flag in flags:
+        if flag in ("unknown", "other"):
+            if flag == "other":
+                named.add("other")
+        elif flag in REPAIR_CAUSES:
+            named.add(flag)
+    return True, sorted(named)
+
+
+def _evidence_identity(
+    delivery_id: str,
+    key: str | None,
+    file_digest: str | None,
+    receipt: dict | None,
+    usable_receipt: bool,
+    receipt_problem: str | None,
+    acquisition: str,
+    contract: str,
+) -> str:
+    if key:
+        return hashlib.sha256(canonical(("key", delivery_id, key)).encode("utf-8")).hexdigest()[:16]
+    if usable_receipt and isinstance(receipt, dict):
+        receipt_sha = receipt.get("sha256") if isinstance(receipt.get("sha256"), str) else None
+        message_id = receipt.get("message_id")
+        if isinstance(message_id, str) and message_id:
+            return hashlib.sha256(
+                canonical(("msg", delivery_id, message_id, file_digest or receipt_sha or "")).encode("utf-8")
+            ).hexdigest()[:16]
+        if receipt_sha or file_digest:
+            return hashlib.sha256(
+                canonical(("sha", delivery_id, receipt_sha or file_digest)).encode("utf-8")
+            ).hexdigest()[:16]
+        return hashlib.sha256(
+            canonical(("receipt", delivery_id, hashlib.sha256(canonical(receipt).encode("utf-8")).hexdigest())).encode("utf-8")
+        ).hexdigest()[:16]
+    if file_digest:
+        return hashlib.sha256(canonical(("file", delivery_id, file_digest)).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(
+        canonical(("unidentified", delivery_id, acquisition, contract, receipt_problem or "")).encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def read_version_evidence(
+    *,
+    delivery_id: str,
+    file_raw: str | None,
+    receipt_raw: str | None,
+    route_flag: str | None,
+    acquisition_flag: str | None,
+    contract_flag: str | None,
+    repair_flags: list[str] | None,
+    stage: str,
+    snapshot: dict | None,
+    identity_key: str | None = None,
+) -> dict:
+    file_path = Path(file_raw).expanduser() if file_raw else None
+    file_exists = bool(file_path and file_path.is_file())
+    file_digest = sha256_file(file_path) if file_exists else None
+    receipt: dict | None = None
+    receipt_problem: str | None = None
+    explicit_receipt = bool(receipt_raw)
+    if explicit_receipt:
+        receipt, receipt_problem = load_receipt_file(receipt_raw)
+    elif file_path is not None:
+        adjacent = Path(str(file_path) + ".source.json")
+        if adjacent.exists():
+            receipt, receipt_problem = load_receipt_file(str(adjacent))
+    variant = classify_receipt_mode(receipt) if isinstance(receipt, dict) else None
+    if isinstance(receipt, dict) and variant == "unsupported" and receipt_problem is None:
+        receipt_problem = "unsupported"
+    receipt_sha = receipt.get("sha256") if isinstance(receipt, dict) and isinstance(receipt.get("sha256"), str) else None
+    if isinstance(receipt, dict) and receipt_problem is None and receipt_sha and file_exists and file_digest != receipt_sha:
+        receipt_problem = "digest_mismatch"
+    usable_receipt = receipt is not None and receipt_problem is None and variant in ("profile", "capture_only", "restored_capture_only", "refinement")
+    mode = str(receipt.get("mode", "")) if isinstance(receipt, dict) and isinstance(receipt.get("mode"), str) else None
+    mode_l = (mode or "").lower()
+
+    checks = None
+    if usable_receipt:
+        if variant == "restored_capture_only" and file_exists and file_path is not None and snapshot and snapshot.get("present"):
+            checks = check_reply_against_profile(file_path, snapshot)
+        else:
+            checks = checks_from_receipt(receipt, snapshot)
+    if checks is None and file_exists and file_path is not None:
+        checks = check_reply_against_profile(file_path, snapshot)
+    derived_contract = contract_from_checks(checks)
+    if contract_flag is not None and derived_contract != "unknown" and contract_flag != derived_contract:
+        raise WevalError(f"--contract {contract_flag} conflicts with mechanical checks ({derived_contract})")
+    contract = derived_contract if derived_contract != "unknown" else (contract_flag or "unknown")
+
+    restoration_evidence = False
+    receipt_causes: list[str] = []
+    if usable_receipt and isinstance(receipt, dict):
+        restoration_evidence, receipt_causes = receipt_restoration_evidence(receipt, variant or "", mode_l)
+
+    if not usable_receipt:
+        mechanical_acquisition = "unknown"
+        mechanical_route = "unknown"
+    else:
+        if variant == "profile":
+            mechanical_route = "paste"
+        elif variant == "refinement":
+            mechanical_route = "rebuilt"
+        else:
+            mechanical_route = "paste"
+        if variant in ("profile", "refinement"):
+            mechanical_acquisition = "acquired"
+        else:
+            if restoration_evidence:
+                if derived_contract == "satisfied":
+                    mechanical_acquisition = "acquired"
+                elif derived_contract == "not_satisfied":
+                    mechanical_acquisition = "capture_only"
+                else:
+                    mechanical_acquisition = "unknown"
+            else:
+                mechanical_acquisition = "capture_only"
+
+    if route_flag is not None:
+        if mechanical_route != "unknown" and route_flag != mechanical_route:
+            raise WevalError(f"--route {route_flag} conflicts with mechanical receipt evidence ({mechanical_route})")
+        route = route_flag
+    else:
+        route = mechanical_route
+
+    if acquisition_flag is not None:
+        if mechanical_acquisition != "unknown" and acquisition_flag != mechanical_acquisition:
+            raise WevalError(
+                f"--acquisition {acquisition_flag} conflicts with mechanical evidence ({mechanical_acquisition})"
+            )
+        if restoration_evidence and acquisition_flag == "acquired" and derived_contract != "satisfied":
+            raise WevalError("--acquisition acquired conflicts with restoration evidence without a satisfied contract")
+        acquisition = acquisition_flag if mechanical_acquisition == "unknown" else mechanical_acquisition
+    else:
+        acquisition = mechanical_acquisition
+    if (
+        acquisition_flag is None
+        and mechanical_acquisition == "unknown"
+        and route_flag in ("owner_file", "paste", "rebuilt", "other")
+        and file_exists
+    ):
+        acquisition = "acquired"
+
+    workflow_repair, workflow_causes = parse_repair_flags(repair_flags)
+    if restoration_evidence and workflow_repair:
+        repair_causes = sorted(set(receipt_causes) | set(workflow_causes))
+        repair_source: str | None = "both"
+    elif restoration_evidence:
+        repair_causes = receipt_causes
+        repair_source = "receipt"
+    elif workflow_repair:
+        repair_causes = workflow_causes
+        repair_source = "workflow"
+    else:
+        repair_causes = []
+        repair_source = None
+
+    if restoration_evidence or workflow_repair or stage == "retry":
+        remediation = "yes"
+    elif stage == "first" and route in ("paste", "owner_file"):
+        remediation = "no"
+    elif stage == "refinement":
+        remediation = "no"
+    else:
+        remediation = "unknown"
+
+    arrival_at = None
+    extracted_at = None
+    original_arrival_at = None
+    if usable_receipt and isinstance(receipt, dict):
+        if variant == "refinement":
+            rmt = receipt.get("refinement_message_time")
+            mt = receipt.get("message_time")
+            arrival_at = rmt if isinstance(rmt, str) and rmt else (mt if isinstance(mt, str) and mt else None)
+        else:
+            oct_ = receipt.get("original_capture_message_time")
+            mt = receipt.get("message_time")
+            arrival_at = oct_ if isinstance(oct_, str) and oct_ else (mt if isinstance(mt, str) and mt else None)
+            if isinstance(oct_, str) and oct_ and isinstance(mt, str) and mt and oct_ != mt:
+                original_arrival_at = oct_
+        ext = receipt.get("extracted_at")
+        extracted_at = ext if isinstance(ext, str) and ext else None
+
+    source_digest = (file_digest or receipt_sha) if (file_digest or receipt_sha) else None
+    identity_hash = _evidence_identity(
+        delivery_id,
+        identity_key,
+        file_digest,
+        receipt,
+        usable_receipt,
+        receipt_problem,
+        acquisition,
+        contract,
+    )
+    evidence: dict = {
+        "stage": stage,
+        "route": route,
+        "acquisition": acquisition,
+        "contract": contract,
+        "contract_checks": compact_checks(checks),
+        "receipt_mode": mode if isinstance(receipt, dict) else None,
+        "receipt_problem": receipt_problem,
+        "arrival_at": arrival_at,
+        "extracted_at": extracted_at,
+        **({"original_arrival_at": original_arrival_at} if original_arrival_at else {}),
+        "source_digest": source_digest[:12] if source_digest else None,
+        "remediation": remediation,
+        "repair_causes": repair_causes,
+        "repair_source": repair_source,
+        "arrival_identity": identity_hash,
+    }
+    return evidence
+
+
+def delivery_evidence_records(con: sqlite3.Connection, delivery_id: str, max_seq: int | None = None) -> list[dict]:
+    sql = "SELECT seq, event_id, payload FROM events WHERE unit_id = ? AND kind = 'delivery_evidence'"
+    params: list[object] = [delivery_id]
+    if max_seq is not None:
+        sql += " AND seq <= ?"
+        params.append(max_seq)
+    sql += " ORDER BY seq"
+    rows = con.execute(sql, params).fetchall()
     records = []
     for row in rows:
         payload = json.loads(row["payload"])
-        payload["observation_id"] = row["event_id"]
-        records.append({"event_id": row["event_id"], "seq": row["seq"], "payload": payload})
-    authority_rows = con.execute(
-        "SELECT seq, payload FROM events WHERE unit_id = ? AND kind = 'authority' ORDER BY seq",
-        (delivery_id,),
-    ).fetchall()
-    for row in authority_rows:
-        update = json.loads(row["payload"])
-        target = update.get("observation_id")
-        for record in records:
-            if record["event_id"] == target:
-                record["payload"]["authority"] = update.get("authority")
+        records.append({"seq": row["seq"], "event_id": row["event_id"], "payload": payload})
     return records
 
 
-def delivery_observations(con: sqlite3.Connection, delivery_id: str) -> list[dict]:
-    return [record["payload"] for record in delivery_observation_records(con, delivery_id)]
+def record_payload(record: dict) -> dict:
+    payload = dict(record["payload"])
+    payload["observation_id"] = record["event_id"]
+    return payload
 
 
-def derive_delivery_outcome(observations: list[dict], withdrawn: bool = False) -> str:
-    if withdrawn:
-        return "withdrawn"
-    if not observations:
-        return "unresolved"
-    accepted = [o for o in observations if o.get("authority") == "accepted"]
-    if not accepted:
-        return "unresolved"
-    usable_all = [
-        o for o in observations
-        if o.get("acquisition") == "acquired" and o.get("contract") == "satisfied"
-    ]
-    accepted_usable = [
-        o for o in accepted
-        if o.get("acquisition") == "acquired" and o.get("contract") == "satisfied"
-    ]
-    if accepted_usable:
-        first_usable = usable_all[0] if usable_all else accepted_usable[0]
-        recovery = first_usable.get("recovery")
-        if recovery in (None, "unknown"):
-            return "unresolved"
-        if recovery == "none":
-            return "clean"
-        return "recovered"
-    if any(o.get("acquisition") in ("acquired", "capture_only") for o in accepted):
-        return "partial"
-    if any(o.get("acquisition") in ("failed", "degraded") for o in accepted):
-        return "lost"
-    return "unresolved"
+def _usable_version(evidence: dict) -> bool:
+    return evidence.get("acquisition") == "acquired" and evidence.get("contract") == "satisfied"
 
 
-def orchestrate_measures(children: list[dict]) -> dict:
-    deliveries = [c for c in children if c.get("kind") == "delivery"]
-    handed_over = len(deliveries)
-    open_deliveries = 0
-    by_outcome = {name: 0 for name in ("clean", "recovered", "partial", "lost", "unresolved", "withdrawn")}
-    dispositions: dict[str, int] = {}
-    recovery_causes: dict[str, int] = {}
-    contributing = 0
-    for child in deliveries:
-        receipt = child.get("receipt")
-        if not receipt:
-            open_deliveries += 1
-            continue
-        outcome = receipt.get("acquisition_outcome") or receipt.get("facts", {}).get("delivery_outcome", "unknown")
-        if outcome in by_outcome:
-            by_outcome[outcome] += 1
-        disposition = receipt.get("disposition") or receipt.get("facts", {}).get("disposition", "undecided")
-        dispositions[disposition] = dispositions.get(disposition, 0) + 1
-        if receipt.get("contribution") is True or disposition in ("used_as_is", "used_with_changes", "part_used"):
-            contributing += 1
-        for observation in receipt.get("observations", []):
-            cause = observation.get("recovery", "unknown")
-            if cause not in ("none", "unknown"):
-                recovery_causes[cause] = recovery_causes.get(cause, 0) + 1
-    usable = by_outcome["clean"] + by_outcome["recovered"]
-    resolved = usable + by_outcome["partial"] + by_outcome["lost"]
+def _reference_for(evidence: dict) -> dict:
     return {
-        "handed_over": handed_over,
-        "open_deliveries": open_deliveries,
-        "by_outcome": by_outcome,
-        "usable": usable,
-        "resolved": resolved,
-        "clean": by_outcome["clean"],
-        "recovered": by_outcome["recovered"],
-        "partial": by_outcome["partial"],
-        "lost": by_outcome["lost"],
-        "unresolved": by_outcome["unresolved"] + open_deliveries,
-        "withdrawn": by_outcome["withdrawn"],
-        "usable_rate_of_handed_over": round(usable / handed_over, 4) if handed_over else None,
-        "clean_first_pass_rate": round(by_outcome["clean"] / handed_over, 4) if handed_over else None,
-        "usable_rate_of_resolved": round(usable / resolved, 4) if resolved else None,
-        "dispositions": dispositions,
-        "contributing_deliveries": contributing,
-        "recovery_causes": recovery_causes,
+        "observation_id": evidence["observation_id"],
+        "arrival_at": evidence.get("arrival_at"),
+        "extracted_at": evidence.get("extracted_at"),
     }
+
+
+def project_delivery_v2(
+    evidence: list[dict],
+    selected_observation_id: str | None = None,
+    terminal_end: str | None = None,
+    profile: dict | None = None,
+) -> dict:
+    _ = profile  # profile facts were applied when the evidence was read
+    items = list(evidence)
+    evidence_out = []
+    for item in items:
+        entry = {k: v for k, v in item.items() if k != "seq"}
+        evidence_out.append(entry)
+
+    # first arrival: an established original returned source or a trustworthy original capture link
+    first_arrival = None
+    original_first = None
+    for item in items:
+        if item.get("stage") == "first" and item.get("source_digest"):
+            original_first = item
+            break
+    if original_first is not None:
+        if original_first.get("original_arrival_at"):
+            first_arrival = {
+                "observation_id": None,
+                "arrival_at": original_first["original_arrival_at"],
+                "extracted_at": None,
+            }
+        else:
+            first_arrival = _reference_for(original_first)
+    else:
+        linked = next((item for item in items if item.get("original_arrival_at")), None)
+        if linked is not None:
+            first_arrival = {
+                "observation_id": None,
+                "arrival_at": linked["original_arrival_at"],
+                "extracted_at": None,
+            }
+
+    # first usable: earliest usable first/retry evidence in journal order
+    first_usable_ev = next(
+        (
+            item
+            for item in items
+            if item.get("stage") in ("first", "retry") and _usable_version(item)
+        ),
+        None,
+    )
+    first_usable = _reference_for(first_usable_ev) if first_usable_ev is not None else None
+
+    final_authoritative = None
+    selected_ev = None
+    if selected_observation_id:
+        selected_ev = next((item for item in items if item.get("observation_id") == selected_observation_id), None)
+        if selected_ev is not None:
+            final_authoritative = _reference_for(selected_ev)
+
+    any_usable = any(_usable_version(item) for item in items)
+    if not any_usable:
+        first_pass = "not_usable"
+    elif first_usable_ev is None:
+        first_pass = "unknown"
+    else:
+        idx = next(i for i, item in enumerate(items) if item.get("observation_id") == first_usable_ev.get("observation_id"))
+        if first_usable_ev.get("stage") == "retry":
+            first_pass = "recovered" if first_usable_ev.get("remediation") == "yes" else "unknown"
+        elif first_usable_ev.get("stage") == "first":
+            if first_usable_ev.get("remediation") == "yes":
+                first_pass = "recovered"
+            elif (
+                first_usable_ev.get("remediation") == "no"
+                and first_usable_ev.get("route") in ("paste", "owner_file")
+                and idx == 0
+            ):
+                first_pass = "clean"
+            elif (
+                first_usable_ev.get("remediation") == "no"
+                and first_usable_ev.get("route") in ("paste", "owner_file")
+                and all(_usable_version(prev) and prev.get("stage") == "first" for prev in items[:idx])
+            ):
+                first_pass = "clean"
+            else:
+                first_pass = "unknown"
+        else:
+            first_pass = "unknown"
+
+    incidents = []
+    for item in items:
+        if item.get("repair_source") is not None:
+            stage = item.get("stage")
+            phase = "initial" if stage in ("first", "retry") else ("refinement" if stage == "refinement" else "unknown")
+            incidents.append(
+                {
+                    "observation_id": item.get("observation_id"),
+                    "phase": phase,
+                    "causes": list(item.get("repair_causes") or []),
+                    "source": item.get("repair_source"),
+                }
+            )
+
+    if terminal_end == "withdrawn":
+        outcome = "withdrawn"
+        usable: bool | None = None
+        unresolved_reason = None
+    elif terminal_end == "lost":
+        outcome = "lost"
+        usable = False
+        unresolved_reason = None
+    elif selected_observation_id is None:
+        outcome = "unresolved"
+        usable = None
+        unresolved_reason = "pending"
+    elif selected_ev is None:
+        outcome = "unresolved"
+        usable = None
+        unresolved_reason = "insufficient_evidence"
+    else:
+        acq = selected_ev.get("acquisition")
+        contract = selected_ev.get("contract")
+        if acq == "acquired" and contract == "satisfied":
+            if first_pass == "clean":
+                outcome = "clean"
+            elif first_pass == "recovered":
+                outcome = "recovered"
+            else:
+                outcome = "usable_unknown"
+            usable = True
+            unresolved_reason = None
+        elif acq == "capture_only" or (acq == "acquired" and contract == "not_satisfied"):
+            outcome = "partial"
+            usable = False
+            unresolved_reason = None
+        elif acq in ("failed", "degraded"):
+            outcome = "lost"
+            usable = False
+            unresolved_reason = None
+        else:
+            outcome = "unresolved"
+            usable = None
+            unresolved_reason = "insufficient_evidence"
+
+    return {
+        "acquisition_outcome": outcome,
+        "usable": usable,
+        "first_pass": first_pass,
+        "first_arrival": first_arrival,
+        "first_usable": first_usable,
+        "final_authoritative": final_authoritative,
+        "evidence": evidence_out,
+        "incidents": incidents,
+        "unresolved_reason": unresolved_reason,
+    }
+
+
+def evidence_problem_codes(evidence: list[dict]) -> list[str]:
+    return sorted({item.get("receipt_problem") for item in evidence if item.get("receipt_problem")})
+
+
+def orchestrate_measures_v2(index: list[dict]) -> dict:
+    by_outcome = {key: 0 for key in OUTCOME_PARTITION}
+    by_purpose: dict[str, dict] = {}
+    recovered_unknown = 0
+    incidents_total = 0
+    affected: set[str] = set()
+    by_cause: dict[str, dict] = {}
+    for entry in index:
+        outcome = entry.get("acquisition_outcome")
+        if outcome not in by_outcome:
+            outcome = "unresolved"
+        by_outcome[outcome] += 1
+        purpose = str(entry.get("purpose") or "unknown")
+        stats = by_purpose.setdefault(
+            purpose,
+            {"handed_over": 0, "usable": 0, "by_outcome": {key: 0 for key in OUTCOME_PARTITION}},
+        )
+        stats["handed_over"] += 1
+        stats["by_outcome"][outcome] += 1
+        if outcome in ("clean", "recovered", "usable_unknown"):
+            stats["usable"] += 1
+        incidents = entry.get("incidents") or []
+        if incidents:
+            affected.add(entry["delivery_id"])
+            incidents_total += len(incidents)
+            for incident in incidents:
+                causes = incident.get("causes") or ["unknown_mechanism"]
+                for cause in causes:
+                    cause_key = "unknown_mechanism" if cause == "unknown" else cause
+                    bucket = by_cause.setdefault(cause_key, {"incidents": 0, "affected": set()})
+                    bucket["incidents"] += 1
+                    bucket["affected"].add(entry["delivery_id"])
+        if entry.get("first_pass") == "recovered":
+            path_named = any(
+                incident.get("phase") == "initial" and (incident.get("causes") or [])
+                for incident in incidents
+            )
+            if not path_named:
+                recovered_unknown += 1
+    handed = len(index)
+    usable = by_outcome["clean"] + by_outcome["recovered"] + by_outcome["usable_unknown"]
+    open_deliveries = sum(
+        1
+        for entry in index
+        if entry.get("acquisition_outcome") == "unresolved" and entry.get("unresolved_reason") == "pending"
+    )
+    return {
+        "handed_over": handed,
+        "usable": usable,
+        "by_outcome": by_outcome,
+        "usable_rate_of_handed_over": round(usable / handed, 4) if handed else None,
+        "clean_first_pass_rate": round(by_outcome["clean"] / handed, 4) if handed else None,
+        "open_deliveries": open_deliveries,
+        "recovered_with_unknown_cause": recovered_unknown,
+        "repairs": {
+            "incidents": incidents_total,
+            "affected_deliveries": len(affected),
+            "by_cause": {
+                cause: {"incidents": bucket["incidents"], "affected_deliveries": len(bucket["affected"])}
+                for cause, bucket in sorted(by_cause.items())
+            },
+        },
+        "by_purpose": by_purpose,
+    }
+
+
+def _insert_delivery_evidence(
+    con: sqlite3.Connection,
+    unit: dict,
+    delivery_id: str,
+    evidence_payload: dict,
+    effective_key: str | None,
+    existing_records: list[dict],
+) -> tuple[str, bool, dict]:
+    identity_hash = evidence_payload["arrival_identity"]
+    existing = next(
+        (record for record in existing_records if record["payload"].get("arrival_identity") == identity_hash),
+        None,
+    )
+    if existing is not None:
+        ep = existing["payload"]
+        for field in ("stage", "route", "acquisition", "contract"):
+            if ep.get(field) != evidence_payload.get(field):
+                raise WevalError(
+                    f"conflicting evidence for the same source ({field}: {ep.get(field)} vs {evidence_payload.get(field)})"
+                )
+        if set(ep.get("repair_causes") or []) != set(evidence_payload.get("repair_causes") or []):
+            raise WevalError("conflicting repair evidence for the same source")
+        return existing["event_id"], False, record_payload(existing)
+    if evidence_payload.get("stage") == "first":
+        for record in existing_records:
+            if record["payload"].get("stage") == "first" and _usable_version(record["payload"]):
+                raise WevalError("ambiguous original return evidence for this delivery")
+    op_key = effective_key or f"delivery_evidence:{delivery_id}:{identity_hash}"
+    row, created = insert_event(
+        con,
+        unit_id=delivery_id,
+        parent_id=unit.get("parent_id"),
+        workflow="orchestrate",
+        kind="delivery_evidence",
+        occurred_at=None,
+        observed_at=now_iso(),
+        source="weval",
+        operation_key=op_key,
+        payload=evidence_payload,
+    )
+    payload = json.loads(row["payload"])
+    payload["observation_id"] = row["event_id"]
+    return row["event_id"], created, payload
+
+
+def _result_receipt_extra(unit: dict, projection: dict) -> dict:
+    return {
+        "schema": 2,
+        "definition_version": ORCH_DEF_V2,
+        "collector_version": ORCH_COLLECTOR_V2,
+        "handed_over_at": unit.get("opened_at"),
+        "acquisition_outcome": projection["acquisition_outcome"],
+        "usable": projection["usable"],
+        "first_pass": projection["first_pass"],
+        "first_arrival": projection["first_arrival"],
+        "first_usable": projection["first_usable"],
+        "final_authoritative": projection["final_authoritative"],
+        "evidence": projection["evidence"],
+        "incidents": projection["incidents"],
+        "unresolved_reason": projection["unresolved_reason"],
+    }
+
+
+def _duplicate_resolve_result(con: sqlite3.Connection, unit: dict, delivery_id: str, args: argparse.Namespace) -> dict:
+    row = con.execute(
+        "SELECT payload FROM events WHERE unit_id = ? AND kind = 'close' ORDER BY seq DESC LIMIT 1",
+        (delivery_id,),
+    ).fetchone()
+    if row is None:
+        raise WevalError(f"delivery already closed: {delivery_id}")
+    payload = json.loads(row["payload"])
+    receipt = payload.get("receipt")
+    selected = payload.get("selected_observation_id")
+    terminal_end = payload.get("terminal_end")
+    if args.save:
+        raise WevalError(f"delivery already resolved: {delivery_id}")
+    if args.use:
+        if selected != args.use:
+            raise WevalError(f"delivery already resolved with different selection: {delivery_id}")
+    elif args.end:
+        if terminal_end != args.end:
+            raise WevalError(f"delivery already resolved with different terminal end: {delivery_id}")
+    elif args.file:
+        if terminal_end:
+            raise WevalError(f"delivery already resolved with terminal end {terminal_end}: {delivery_id}")
+        file_path = Path(args.file).expanduser()
+        if file_path.is_file() and selected:
+            records = delivery_evidence_records(con, delivery_id)
+            selected_rec = next((r for r in records if r["event_id"] == selected), None)
+            if selected_rec is not None:
+                candidate = read_version_evidence(
+                    delivery_id=delivery_id,
+                    file_raw=args.file,
+                    receipt_raw=args.receipt if hasattr(args, "receipt") else None,
+                    route_flag=getattr(args, "route", None),
+                    acquisition_flag=getattr(args, "acquisition", None),
+                    contract_flag=getattr(args, "contract", None),
+                    repair_flags=getattr(args, "repair", None),
+                    stage=getattr(args, "stage", "unknown"),
+                    snapshot=unit.get("profile_snapshot"),
+                    identity_key=args.key,
+                )
+                if candidate["arrival_identity"] != selected_rec["payload"].get("arrival_identity"):
+                    raise WevalError(f"delivery already resolved with a different selection: {delivery_id}")
+    elif args.first_file:
+        raise WevalError(f"delivery already resolved: {delivery_id}")
+    return {
+        "enabled": True,
+        "action": "duplicate_resolve_noop",
+        "delivery_id": delivery_id,
+        "round_id": unit.get("parent_id"),
+        "acquisition_outcome": (receipt or {}).get("acquisition_outcome"),
+        "usable": (receipt or {}).get("usable"),
+        "first_pass": (receipt or {}).get("first_pass"),
+        "observation_id": selected,
+        "receipt": receipt,
+        "wrote": False,
+    }
+
+
+def cmd_orchestrate_resolve(args: argparse.Namespace) -> dict:
+    observed_at = now_iso()
+    con = open_store()
+    try:
+        with transaction(con):
+            unit = project_unit(con, args.delivery)
+            if unit is None:
+                raise WevalError(f"delivery not found: {args.delivery}")
+            if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
+                raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
+            if unit.get("definition_version") != ORCH_DEF_V2:
+                raise WevalError(f"legacy orchestrate delivery is not writable under orchestrate/2: {args.delivery}")
+            if unit["status"] in ("closed", "abandoned"):
+                return _duplicate_resolve_result(con, unit, args.delivery, args)
+            ensure_parent_open(con, unit)
+
+            has_file = bool(args.file)
+            has_use = bool(args.use)
+            has_end = bool(args.end)
+            has_save = bool(args.save)
+            first_companion = any(
+                [
+                    args.first_file,
+                    args.first_receipt,
+                    args.first_route,
+                    args.first_repair,
+                ]
+            )
+            if args.first_file and not has_file:
+                raise WevalError("--first-file requires --file")
+            if first_companion and not args.first_file:
+                raise WevalError("--first-* options require --first-file")
+            if has_use and (has_file or has_end or has_save or args.first_file):
+                raise WevalError("--use cannot be combined with --file, --end, --save or --first-file")
+            if has_end and (has_file or has_use or has_save or args.first_file):
+                raise WevalError("--end cannot be combined with --file, --use, --save or --first-file")
+            if has_save and (has_use or has_end):
+                raise WevalError("--save cannot be combined with --use or --end")
+            if not (has_file or has_use or has_end or has_save):
+                raise WevalError("resolve requires --file, --use, --end or --save with fileless evidence")
+            if has_use:
+                disallowed = (
+                    args.receipt
+                    or args.route
+                    or args.repair
+                    or args.acquisition
+                    or args.contract
+                    or (args.stage and args.stage != "unknown")
+                )
+                if disallowed:
+                    raise WevalError("--use selects an existing saved version and cannot carry import options")
+            if has_end:
+                disallowed = (
+                    args.receipt
+                    or args.route
+                    or args.repair
+                    or args.acquisition
+                    or args.contract
+                    or (args.stage and args.stage != "unknown")
+                )
+                if disallowed:
+                    raise WevalError("--end cannot carry import options")
+            if has_save and not has_file:
+                if args.acquisition not in (None, "failed", "degraded", "unknown"):
+                    raise WevalError("fileless --save supports only failed, degraded or unknown acquisition")
+                if not args.repair and args.acquisition not in ("failed", "degraded"):
+                    raise WevalError("fileless --save requires --acquisition failed|degraded or --repair")
+
+            existing_records = delivery_evidence_records(con, args.delivery)
+            created_any = False
+            first_obs_id = None
+            if has_file:
+                if args.first_file:
+                    first_stage = "first"
+                    first_identity_key = f"{args.key}:first" if args.key else None
+                    first_evidence = read_version_evidence(
+                        delivery_id=args.delivery,
+                        file_raw=args.first_file,
+                        receipt_raw=args.first_receipt,
+                        route_flag=args.first_route,
+                        acquisition_flag=None,
+                        contract_flag=None,
+                        repair_flags=args.first_repair,
+                        stage=first_stage,
+                        snapshot=unit.get("profile_snapshot"),
+                        identity_key=first_identity_key,
+                    )
+                    first_obs_id, first_created, _ = _insert_delivery_evidence(
+                        con,
+                        unit,
+                        args.delivery,
+                        first_evidence,
+                        first_identity_key,
+                        existing_records,
+                    )
+                    created_any = created_any or first_created
+                    existing_records = delivery_evidence_records(con, args.delivery)
+                main_evidence = read_version_evidence(
+                    delivery_id=args.delivery,
+                    file_raw=args.file,
+                    receipt_raw=args.receipt,
+                    route_flag=args.route,
+                    acquisition_flag=args.acquisition,
+                    contract_flag=args.contract,
+                    repair_flags=args.repair,
+                    stage=args.stage or "unknown",
+                    snapshot=unit.get("profile_snapshot"),
+                    identity_key=args.key,
+                )
+                main_obs_id, main_created, main_payload = _insert_delivery_evidence(
+                    con,
+                    unit,
+                    args.delivery,
+                    main_evidence,
+                    args.key,
+                    existing_records,
+                )
+                created_any = created_any or main_created
+                records = delivery_evidence_records(con, args.delivery)
+                if has_save:
+                    return {
+                        "enabled": True,
+                        "action": "saved" if created_any else "duplicate_evidence_noop",
+                        "delivery_id": args.delivery,
+                        "round_id": unit.get("parent_id"),
+                        "observation_id": main_obs_id,
+                        **({"first_observation_id": first_obs_id} if first_obs_id else {}),
+                        "stage": main_payload.get("stage"),
+                        "acquisition": main_payload.get("acquisition"),
+                        "contract": main_payload.get("contract"),
+                        "remediation": main_payload.get("remediation"),
+                        "repair_causes": main_payload.get("repair_causes"),
+                        "wrote": created_any,
+                    }
+                selected_observation_id = main_obs_id
+                terminal_end = None
+            elif has_use:
+                records = delivery_evidence_records(con, args.delivery)
+                target = next((r for r in records if r["event_id"] == args.use), None)
+                if target is None:
+                    raise WevalError(f"observation not found for delivery: {args.use}")
+                selected_observation_id = args.use
+                terminal_end = None
+            elif has_end:
+                records = delivery_evidence_records(con, args.delivery)
+                selected_observation_id = None
+                terminal_end = args.end
+            else:  # fileless save
+                fileless_evidence = read_version_evidence(
+                    delivery_id=args.delivery,
+                    file_raw=None,
+                    receipt_raw=None,
+                    route_flag=None,
+                    acquisition_flag=args.acquisition,
+                    contract_flag=args.contract,
+                    repair_flags=args.repair,
+                    stage=args.stage or "unknown",
+                    snapshot=unit.get("profile_snapshot"),
+                    identity_key=args.key,
+                )
+                obs_id, created, payload = _insert_delivery_evidence(
+                    con,
+                    unit,
+                    args.delivery,
+                    fileless_evidence,
+                    args.key,
+                    existing_records,
+                )
+                return {
+                    "enabled": True,
+                    "action": "saved" if created else "duplicate_evidence_noop",
+                    "delivery_id": args.delivery,
+                    "round_id": unit.get("parent_id"),
+                    "observation_id": obs_id,
+                    "stage": payload.get("stage"),
+                    "acquisition": payload.get("acquisition"),
+                    "contract": payload.get("contract"),
+                    "remediation": payload.get("remediation"),
+                    "repair_causes": payload.get("repair_causes"),
+                    "wrote": created,
+                }
+
+            records = delivery_evidence_records(con, args.delivery)
+            evidence = [record_payload(record) for record in records]
+            projection = project_delivery_v2(
+                evidence,
+                selected_observation_id=selected_observation_id,
+                terminal_end=terminal_end,
+                profile=unit.get("profile_snapshot"),
+            )
+            outcome = projection["acquisition_outcome"]
+            extra = _result_receipt_extra(unit, projection)
+            res = close_unit(
+                con,
+                args.delivery,
+                args,
+                outcome_override=outcome,
+                facts_override={},
+                effort_override=make_effort_unavailable("round-level effort only"),
+                key_override=f"resolve:{args.delivery}",
+                receipt_extra=extra,
+                close_payload_extra={
+                    **({"selected_observation_id": selected_observation_id} if selected_observation_id else {}),
+                    **({"terminal_end": terminal_end} if terminal_end else {}),
+                },
+            )
+            return {
+                "enabled": True,
+                "action": "resolved",
+                "delivery_id": args.delivery,
+                "round_id": unit.get("parent_id"),
+                "acquisition_outcome": outcome,
+                "usable": projection["usable"],
+                "first_pass": projection["first_pass"],
+                "observation_id": selected_observation_id,
+                "receipt": res["receipt"],
+                "wrote": res.get("wrote", True),
+            }
+    finally:
+        con.close()
 
 
 def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
@@ -2308,6 +3352,15 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
                     return {"enabled": False, "workflow": "orchestrate", "action": "disabled", "reason": "default_off"}
             if live:
                 unit = project_unit(con, live["unit_id"])
+                if unit.get("definition_version") != ORCH_DEF_V2:
+                    return {
+                        "enabled": False,
+                        "workflow": "orchestrate",
+                        "action": "disabled",
+                        "reason": "legacy_continuation",
+                        "round_id": unit["unit_id"],
+                        "warning": "Legacy orchestrate continuation; measurement unavailable under orchestrate/2 (use --off to release).",
+                    }
                 action = "resumed" if unit["status"] == "suspended" else "attached"
                 prior_slice_missing = False
                 base_key = args.key
@@ -2356,6 +3409,7 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
                     "action": action,
                     "round_id": unit["unit_id"],
                     "unit_id": unit["unit_id"],
+                    "definition_version": ORCH_DEF_V2,
                     "purpose": attached["purpose"],
                     "gates": attached.get("gates"),
                     "status": attached["status"],
@@ -2376,6 +3430,7 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
                 "session_id": args.session,
                 "open_marker": None,
                 "open_anchor": open_anchor,
+                "definition_version": ORCH_DEF_V2,
             }
             if args.key:
                 existing_row = event_by_key(con, args.key)
@@ -2392,6 +3447,7 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
                             "action": "duplicate_open_noop",
                             "round_id": existing_row["unit_id"],
                             "unit_id": existing_row["unit_id"],
+                            "definition_version": ORCH_DEF_V2,
                             "purpose": args.kind,
                             "gates": gates,
                             "status": "open",
@@ -2424,6 +3480,7 @@ def cmd_orchestrate_open(args: argparse.Namespace) -> dict:
                 "action": "opened",
                 "round_id": real_unit_id,
                 "unit_id": real_unit_id,
+                "definition_version": ORCH_DEF_V2,
                 "purpose": args.kind,
                 "gates": gates,
                 "status": "open",
@@ -2439,7 +3496,7 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
     observed_at = now_iso()
     brief_path = Path(args.brief).expanduser().resolve()
     brief_key = "brief_" + hashlib.sha256(str(brief_path).encode("utf-8")).hexdigest()[:24]
-    profile = snapshot_profile(brief_path)
+    profile = snapshot_profile(brief_path, getattr(args, "profile", None))
     con = open_store()
     try:
         with transaction(con):
@@ -2450,7 +3507,9 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
                 raise WevalError(f"unit is not an orchestrate round: {args.round}")
             if parent["status"] in ("closed", "abandoned"):
                 raise WevalError(f"round is closed: {args.round}")
-            purpose = args.purpose or args.role or "consultation"
+            if parent.get("definition_version") != ORCH_DEF_V2:
+                raise WevalError(f"legacy orchestrate round is not writable under orchestrate/2: {args.round}")
+            purpose = args.purpose or "consultation"
             payload = {
                 "unit_kind": "delivery",
                 "purpose": purpose,
@@ -2459,10 +3518,9 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
                 "brief_key": brief_key,
                 "brief_name": brief_path.name,
                 "profile_snapshot": profile,
-                "role": args.role,
-                "model": args.model,
                 "channel": args.channel,
                 "parent_kind": "round",
+                "definition_version": parent.get("definition_version"),
             }
             for existing_child in children_of(con, args.round):
                 if existing_child.get("kind") == "delivery" and existing_child.get("brief_key") == brief_key:
@@ -2473,10 +3531,8 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
                         "unit_id": existing_child["unit_id"],
                         "round_id": args.round,
                         "purpose": existing_child.get("purpose"),
-                        "role": existing_child.get("role"),
-                        "model": existing_child.get("model"),
                         "channel": existing_child.get("channel"),
-                        "profile_present": bool(profile.get("present")),
+                        "profile_present": bool((existing_child.get("profile_snapshot") or {}).get("present")),
                         "status": existing_child.get("status"),
                         "wrote": False,
                     }
@@ -2510,7 +3566,7 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
                 occurred_at=None,
                 observed_at=observed_at,
                 source="weval",
-                operation_key=args.key or "handover:" + uuid.uuid4().hex,
+                operation_key=args.key or f"handover:{args.round}:{brief_key}",
                 payload=payload,
             )
             return {
@@ -2520,557 +3576,9 @@ def cmd_orchestrate_handover(args: argparse.Namespace) -> dict:
                 "unit_id": row["unit_id"],
                 "round_id": args.round,
                 "purpose": purpose,
-                "role": args.role,
-                "model": args.model,
                 "channel": args.channel,
                 "profile_present": bool(profile.get("present")),
                 "wrote": created,
-            }
-    finally:
-        con.close()
-
-
-def _insert_authority_event(
-    con: sqlite3.Connection,
-    unit: dict,
-    observation_id: str,
-    authority: str,
-    session: str,
-    observed_at: str,
-    key: str | None = None,
-) -> tuple[sqlite3.Row, bool]:
-    payload = {
-        "observation_id": observation_id,
-        "authority": authority,
-        "session_id": session,
-    }
-    return insert_event(
-        con,
-        unit_id=unit["unit_id"],
-        parent_id=unit.get("parent_id"),
-        workflow="orchestrate",
-        kind="authority",
-        occurred_at=None,
-        observed_at=observed_at,
-        source="weval",
-        operation_key=key or "authority:" + uuid.uuid4().hex,
-        payload=payload,
-    )
-
-
-def _identity_hash_for_lookup(file_raw: str | None, receipt_raw: str | None) -> str | None:
-    file_digest = None
-    if file_raw:
-        path = Path(file_raw).expanduser()
-        if path.is_file():
-            file_digest = sha256_file(path)
-    receipt, receipt_error = load_receipt_file(receipt_raw)
-    if receipt_error:
-        receipt = None
-    receipt_sha = receipt.get("sha256") if isinstance(receipt, dict) and isinstance(receipt.get("sha256"), str) else None
-    consistent = not (receipt is not None and receipt_sha and file_digest and file_digest != receipt_sha)
-    if isinstance(receipt, dict) and consistent:
-        message_id = receipt.get("message_id")
-        if isinstance(message_id, str) and message_id:
-            return hashlib.sha256(canonical(("msg", message_id, receipt_sha or "")).encode("utf-8")).hexdigest()[:16]
-        if receipt_sha:
-            return hashlib.sha256(canonical(("sha", receipt_sha)).encode("utf-8")).hexdigest()[:16]
-    if file_digest:
-        return hashlib.sha256(canonical(("file", file_digest)).encode("utf-8")).hexdigest()[:16]
-    return None
-
-
-def cmd_orchestrate_receive(args: argparse.Namespace) -> dict:
-    observed_at = now_iso()
-    con = open_store()
-    try:
-        with transaction(con):
-            unit = project_unit(con, args.delivery)
-            if unit is None:
-                raise WevalError(f"delivery not found: {args.delivery}")
-            if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
-                raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
-            if unit["status"] in ("closed", "abandoned"):
-                raise WevalError(f"delivery already disposed: {args.delivery}")
-            ensure_parent_open(con, unit)
-            prior_records = delivery_observation_records(con, args.delivery)
-            prior_obs = [r["payload"] for r in prior_records]
-            receipt, receipt_error = load_receipt_file(args.receipt)
-            receipt_supplied = bool(args.receipt)
-            file_path = Path(args.file).expanduser() if args.file else None
-            file_exists = bool(file_path and file_path.is_file())
-            file_digest = sha256_file(file_path) if file_exists else None
-            mode = str(receipt.get("mode", "")) if isinstance(receipt, dict) else ""
-            mode_lower = mode.lower()
-            receipt_sha = (
-                receipt.get("sha256")
-                if isinstance(receipt, dict) and isinstance(receipt.get("sha256"), str)
-                else None
-            )
-            digest_mismatch = bool(
-                receipt is not None and receipt_sha and file_exists and file_digest != receipt_sha
-            )
-            use_receipt = receipt is not None and not digest_mismatch
-            receipt_problem = receipt_error or ("digest_mismatch" if digest_mismatch else None)
-
-            checks = None
-            if use_receipt:
-                checks = checks_from_receipt(receipt, unit.get("profile_snapshot"))
-            if checks is None and file_exists:
-                checks = check_reply_against_profile(file_path, unit.get("profile_snapshot"))
-            derived_contract = contract_from_checks(checks)
-
-            restored_receipt = bool(
-                isinstance(receipt, dict) and receipt.get("restored") is True
-            )
-            mode_restored = restored_receipt or ("restored" in mode_lower)
-            if receipt_error or (receipt is not None and not use_receipt):
-                mechanical_acquisition = "unknown"
-            elif use_receipt:
-                if mode in ("profile", "refinement-diff-applied") or mode.startswith("profile"):
-                    mechanical_acquisition = "acquired"
-                elif mode_lower.startswith("capture-only"):
-                    if mode_restored and derived_contract == "satisfied":
-                        mechanical_acquisition = "acquired"
-                    else:
-                        mechanical_acquisition = "capture_only"
-                elif mode_restored and derived_contract == "satisfied":
-                    mechanical_acquisition = "acquired"
-                else:
-                    mechanical_acquisition = "unknown"
-            elif receipt is None and not receipt_supplied and file_exists:
-                mechanical_acquisition = "acquired"
-            else:
-                mechanical_acquisition = "unknown"
-
-            if args.contract is not None and derived_contract != "unknown" and args.contract != derived_contract:
-                raise WevalError(
-                    f"--contract {args.contract} conflicts with mechanical checks ({derived_contract})"
-                )
-            contract = derived_contract if derived_contract != "unknown" else (args.contract or "unknown")
-
-            if args.acquisition is not None and mechanical_acquisition != "unknown" and args.acquisition != mechanical_acquisition:
-                raise WevalError(
-                    f"--acquisition {args.acquisition} conflicts with mechanical evidence ({mechanical_acquisition})"
-                )
-            acquisition = args.acquisition if args.acquisition is not None else mechanical_acquisition
-
-            if args.arrival:
-                arrival = args.arrival
-            elif receipt is not None or receipt_supplied:
-                arrival = "paste"
-            elif args.file:
-                arrival = "owner_file"
-            else:
-                arrival = "none"
-
-            if args.recovery is not None:
-                recovery = args.recovery
-            elif "marker-restored" in mode_lower:
-                recovery = "marker_restore"
-            elif "collapse-restored" in mode_lower:
-                recovery = "collapse_restore"
-            elif "truncation" in mode_lower:
-                recovery = "truncation_replace"
-            elif restored_receipt:
-                recovery = "marker_restore"
-            elif mode_lower.startswith("capture-only"):
-                recovery = "unknown"
-            elif acquisition != "acquired" or contract != "satisfied":
-                recovery = "unknown"
-            elif receipt_problem:
-                recovery = "unknown"
-            else:
-                prior_cut = None
-                prior_usable_clean = False
-                prior_unknown = False
-                for prior in prior_obs:
-                    acq = prior.get("acquisition")
-                    con_ = prior.get("contract")
-                    if acq == "acquired" and con_ == "satisfied":
-                        prior_usable_clean = True
-                    if acq in ("capture_only", "failed", "degraded") or con_ == "not_satisfied":
-                        if prior_cut is None:
-                            prior_cut = prior
-                    if not (acq == "acquired" and con_ == "satisfied") and (
-                        acq == "unknown" or con_ == "unknown"
-                    ):
-                        prior_unknown = True
-                if prior_cut is not None:
-                    cause = prior_cut.get("recovery")
-                    if cause in (
-                        "acquisition_retry",
-                        "marker_restore",
-                        "collapse_restore",
-                        "truncation_replace",
-                        "other",
-                    ):
-                        recovery = cause
-                    else:
-                        recovery = "other"
-                elif prior_unknown and not prior_usable_clean:
-                    recovery = "unknown"
-                elif prior_usable_clean:
-                    recovery = "none"
-                elif args.arrival == "owner_file" or (receipt is None and file_exists and not receipt_supplied):
-                    recovery = "unknown"
-                elif use_receipt and mode in ("profile", "refinement-diff-applied"):
-                    recovery = "none"
-                else:
-                    recovery = "unknown"
-
-            authority = args.authority or "candidate"
-            arrival_at = None
-            extracted_at = None
-            if isinstance(receipt, dict):
-                arrival_at = (
-                    receipt.get("message_time")
-                    or receipt.get("original_capture_message_time")
-                    or receipt.get("refinement_message_time")
-                )
-                extracted_at = receipt.get("extracted_at")
-
-            if args.key:
-                identity_basis = "explicit_key"
-                identity_tuple = ("key", args.key)
-                identity_known = True
-            elif isinstance(receipt, dict) and use_receipt:
-                message_id = receipt.get("message_id")
-                if isinstance(message_id, str) and message_id:
-                    identity_basis = "receipt_message_id"
-                    identity_tuple = ("msg", message_id, receipt_sha or "")
-                elif receipt_sha:
-                    identity_basis = "receipt_digest"
-                    identity_tuple = ("sha", receipt_sha)
-                elif file_digest:
-                    identity_basis = "file_content"
-                    identity_tuple = ("file", file_digest)
-                else:
-                    identity_basis = "receipt_content"
-                    identity_tuple = (
-                        "receipt",
-                        hashlib.sha256(canonical(receipt).encode("utf-8")).hexdigest(),
-                    )
-                identity_known = True
-            elif file_digest:
-                identity_basis = "file_content"
-                identity_tuple = ("file", file_digest)
-                identity_known = True
-            else:
-                identity_basis = "unidentified"
-                identity_tuple = (
-                    "unidentified",
-                    arrival,
-                    receipt_problem or "",
-                    acquisition,
-                    contract,
-                )
-                identity_known = False
-            identity_hash = hashlib.sha256(canonical(identity_tuple).encode("utf-8")).hexdigest()[:16]
-
-            if args.key is None:
-                existing_record = next(
-                    (
-                        record
-                        for record in prior_records
-                        if record["payload"].get("arrival_identity") == identity_hash
-                    ),
-                    None,
-                )
-                if existing_record is not None:
-                    existing_payload = existing_record["payload"]
-                    if args.authority and args.authority != existing_payload.get("authority"):
-                        _insert_authority_event(
-                            con,
-                            unit,
-                            existing_record["event_id"],
-                            args.authority,
-                            args.session,
-                            observed_at,
-                        )
-                        records = delivery_observation_records(con, args.delivery)
-                        updated = next(r for r in records if r["event_id"] == existing_record["event_id"])
-                        return {
-                            "enabled": True,
-                            "action": "authority_updated",
-                            "delivery_id": args.delivery,
-                            "round_id": unit["parent_id"],
-                            "observation": updated["payload"],
-                            "observation_id": existing_record["event_id"],
-                            "observations_count": len(records),
-                            "delivery_outcome_so_far": derive_delivery_outcome(
-                                [r["payload"] for r in records]
-                            ),
-                            "wrote": True,
-                        }
-                    return {
-                        "enabled": True,
-                        "action": "duplicate_receive_noop",
-                        "delivery_id": args.delivery,
-                        "round_id": unit["parent_id"],
-                        "observation": existing_payload,
-                        "observation_id": existing_record["event_id"],
-                        "observations_count": len(prior_records),
-                        "delivery_outcome_so_far": derive_delivery_outcome(prior_obs),
-                        "wrote": False,
-                    }
-
-            observation = {
-                "arrival": arrival,
-                "acquisition": acquisition,
-                "contract": contract,
-                "recovery": recovery,
-                "authority": authority,
-                "contract_checks": checks,
-                "receipt_mode": mode or None,
-                "receipt_schema": receipt.get("schema") if isinstance(receipt, dict) else None,
-                "receipt_error": receipt_problem,
-                "receipt_present": receipt is not None,
-                "receipt_used": use_receipt,
-                "file_present": file_exists,
-                "arrival_at": arrival_at,
-                "extracted_at": extracted_at,
-                "source_digest": (file_digest or receipt_sha)[:12] if (file_digest or receipt_sha) else None,
-                "arrival_identity": identity_hash,
-                "identity_basis": identity_basis,
-                "identity_known": identity_known,
-                "cause": args.cause or "",
-            }
-            op_key = args.key or ("receive:" + args.delivery + ":" + identity_hash)
-            row, created = insert_event(
-                con,
-                unit_id=args.delivery,
-                parent_id=unit["parent_id"],
-                workflow="orchestrate",
-                kind="receive",
-                occurred_at=None,
-                observed_at=observed_at,
-                source="weval",
-                operation_key=op_key,
-                payload=observation,
-            )
-            records = delivery_observation_records(con, args.delivery)
-            if created:
-                observation["observation_id"] = row["event_id"]
-            else:
-                matched = next((r for r in records if r["event_id"] == row["event_id"]), None)
-                if matched:
-                    observation = matched["payload"]
-            return {
-                "enabled": True,
-                "action": "received" if created else "duplicate_receive_noop",
-                "delivery_id": args.delivery,
-                "round_id": unit["parent_id"],
-                "observation": observation,
-                "observation_id": row["event_id"],
-                "observations_count": len(records),
-                "delivery_outcome_so_far": derive_delivery_outcome(
-                    [r["payload"] for r in records]
-                ),
-                "wrote": created,
-            }
-    finally:
-        con.close()
-
-
-def cmd_orchestrate_authority(args: argparse.Namespace) -> dict:
-    observed_at = now_iso()
-    con = open_store()
-    try:
-        with transaction(con):
-            unit = project_unit(con, args.delivery)
-            if unit is None:
-                raise WevalError(f"delivery not found: {args.delivery}")
-            if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
-                raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
-            if unit["status"] in ("closed", "abandoned"):
-                raise WevalError(f"delivery already disposed: {args.delivery}")
-            ensure_parent_open(con, unit)
-            records = delivery_observation_records(con, args.delivery)
-            if not records:
-                raise WevalError("delivery has no observations to update")
-            target = None
-            if args.observation:
-                target = next((record for record in records if record["event_id"] == args.observation), None)
-                if target is None:
-                    raise WevalError(f"observation not found: {args.observation}")
-            elif args.file or args.receipt:
-                identity_hash = _identity_hash_for_lookup(args.file, args.receipt)
-                if identity_hash:
-                    matches = [
-                        record
-                        for record in records
-                        if record["payload"].get("arrival_identity") == identity_hash
-                    ]
-                    if matches:
-                        target = matches[-1]
-                if target is None:
-                    raise WevalError("no existing observation matches the supplied file/receipt")
-            else:
-                target = records[-1]
-            current = target["payload"].get("authority")
-            if current == args.authority:
-                return {
-                    "enabled": True,
-                    "action": "duplicate_authority_noop",
-                    "delivery_id": args.delivery,
-                    "round_id": unit["parent_id"],
-                    "observation_id": target["event_id"],
-                    "authority": args.authority,
-                    "observations_count": len(records),
-                    "delivery_outcome_so_far": derive_delivery_outcome(
-                        [record["payload"] for record in records]
-                    ),
-                    "wrote": False,
-                }
-            _insert_authority_event(
-                con,
-                unit,
-                target["event_id"],
-                args.authority,
-                args.session,
-                observed_at,
-                key=args.key,
-            )
-            updated_records = delivery_observation_records(con, args.delivery)
-            updated = next(r for r in updated_records if r["event_id"] == target["event_id"])
-            return {
-                "enabled": True,
-                "action": "authority_updated",
-                "delivery_id": args.delivery,
-                "round_id": unit["parent_id"],
-                "observation_id": target["event_id"],
-                "observation": updated["payload"],
-                "observations_count": len(updated_records),
-                "delivery_outcome_so_far": derive_delivery_outcome(
-                    [record["payload"] for record in updated_records]
-                ),
-                "wrote": True,
-            }
-    finally:
-        con.close()
-
-
-def cmd_orchestrate_dispose(args: argparse.Namespace) -> dict:
-    observed_at = now_iso()
-    con = open_store()
-    try:
-        with transaction(con):
-            unit = project_unit(con, args.delivery)
-            if unit is None:
-                raise WevalError(f"delivery not found: {args.delivery}")
-            if unit["workflow"] != "orchestrate" or unit["kind"] != "delivery":
-                raise WevalError(f"unit is not an orchestrate delivery: {args.delivery}")
-            if unit["status"] not in ("closed", "abandoned"):
-                ensure_parent_open(con, unit)
-            if args.disposition == "undecided" and not getattr(args, "final", False):
-                if unit["status"] in ("closed", "abandoned"):
-                    res = close_unit(
-                        con,
-                        args.delivery,
-                        args,
-                        outcome_override=unit.get("outcome") or "unknown",
-                        facts_override=(unit.get("receipt") or {}).get("facts", {}),
-                        effort_override=make_effort_unavailable("duplicate close"),
-                        key_override=args.key or f"dispose:{args.delivery}",
-                    )
-                    return {
-                        "enabled": True,
-                        "action": res["action"],
-                        "delivery_id": args.delivery,
-                        "round_id": unit["parent_id"],
-                        "acquisition_outcome": (res["receipt"] or {}).get("acquisition_outcome"),
-                        "receipt": res["receipt"],
-                    }
-                key = args.key or "pending-dispose:" + uuid.uuid4().hex
-                insert_event(
-                    con,
-                    unit_id=args.delivery,
-                    parent_id=unit["parent_id"],
-                    workflow="orchestrate",
-                    kind="pending_disposition",
-                    occurred_at=None,
-                    observed_at=observed_at,
-                    source="weval",
-                    operation_key=key,
-                    payload={"disposition": "undecided", "session_id": args.session},
-                )
-                return {
-                    "enabled": True,
-                    "action": "pending_disposition",
-                    "delivery_id": args.delivery,
-                    "round_id": unit["parent_id"],
-                    "acquisition_outcome": None,
-                    "receipt": None,
-                    "wrote": True,
-                }
-            records = delivery_observation_records(con, args.delivery)
-            observations = [record["payload"] for record in records]
-            if records and records[-1]["payload"].get("authority") == "candidate":
-                target = records[-1]
-                _insert_authority_event(
-                    con,
-                    unit,
-                    target["event_id"],
-                    "accepted",
-                    args.session,
-                    observed_at,
-                )
-                records = delivery_observation_records(con, args.delivery)
-                observations = [record["payload"] for record in records]
-            outcome = derive_delivery_outcome(observations, withdrawn=args.withdrawn)
-            contribution = args.disposition in ("used_as_is", "used_with_changes", "part_used")
-            facts = {
-                "delivery_outcome": outcome,
-                "disposition": args.disposition,
-                "contribution": contribution,
-                "withdrawn": bool(args.withdrawn),
-            }
-            extra_facts = parse_facts(getattr(args, "facts", None))
-            if extra_facts:
-                facts.update(extra_facts)
-            key = args.key or f"dispose:{args.delivery}"
-            if unit["status"] in ("closed", "abandoned"):
-                res = close_unit(
-                    con,
-                    args.delivery,
-                    args,
-                    outcome_override=outcome,
-                    facts_override=facts,
-                    effort_override=make_effort_unavailable("duplicate close"),
-                    key_override=key,
-                )
-                return {
-                    "enabled": True,
-                    "action": res["action"],
-                    "delivery_id": args.delivery,
-                    "round_id": unit["parent_id"],
-                    "acquisition_outcome": outcome,
-                    "receipt": res["receipt"],
-                }
-            res = close_unit(
-                con,
-                args.delivery,
-                args,
-                outcome_override=outcome,
-                facts_override=facts,
-                effort_override=make_effort_unavailable("round-level effort only"),
-                key_override=key,
-                receipt_extra={
-                    "acquisition_outcome": outcome,
-                    "disposition": args.disposition,
-                    "contribution": contribution,
-                    "observations": observations,
-                    "usable": outcome in ("clean", "recovered"),
-                },
-            )
-            return {
-                "enabled": True,
-                "action": res["action"],
-                "delivery_id": args.delivery,
-                "round_id": unit["parent_id"],
-                "acquisition_outcome": outcome,
-                "receipt": res["receipt"],
             }
     finally:
         con.close()
@@ -3114,6 +3622,8 @@ def cmd_orchestrate_suspend(args: argparse.Namespace) -> dict:
                 operation_key=args.key or "suspend:" + uuid.uuid4().hex,
                 payload={"reason": args.reason or "", "session_id": args.session, "slice_captured": bool(fact)},
             )
+            if isinstance(effort, dict) and effort.get("coverage") != "unavailable":
+                effort = {**effort, "scope": "direct_sessions"}
             return {
                 "enabled": True,
                 "action": "suspended",
@@ -3127,9 +3637,189 @@ def cmd_orchestrate_suspend(args: argparse.Namespace) -> dict:
         con.close()
 
 
+def _fact_overlap(reports: list[dict]) -> bool:
+    bounds = sorted(
+        (report.get("left_ms"), report.get("right_ms"))
+        for report in reports
+        if report.get("left_ms") is not None and report.get("right_ms") is not None
+    )
+    for i in range(1, len(bounds)):
+        if bounds[i][0] < bounds[i - 1][1]:
+            return True
+    return False
+
+
+def _apply_v2_effort_rules(aggregate: dict, reports: list[dict]) -> dict:
+    aggregate["scope"] = "direct_sessions"
+    if aggregate.get("coverage") != "unavailable" and _fact_overlap(reports):
+        aggregate["agent_active_ms"] = None
+        aggregate["agent_active_s"] = None
+        aggregate["coverage"] = "partial"
+    return aggregate
+
+
+def build_round_delivery_index(con: sqlite3.Connection, round_id: str) -> list[dict]:
+    index = []
+    for child in children_of(con, round_id):
+        if child.get("kind") != "delivery":
+            continue
+        receipt = child.get("receipt")
+        if receipt and receipt.get("definition_version") == ORCH_DEF_V2:
+            evidence = receipt.get("evidence") or []
+            index.append(
+                {
+                    "delivery_id": child["unit_id"],
+                    "purpose": receipt.get("purpose") or child.get("purpose") or "consultation",
+                    "acquisition_outcome": receipt.get("acquisition_outcome"),
+                    "first_pass": receipt.get("first_pass"),
+                    "unresolved_reason": receipt.get("unresolved_reason"),
+                    "incidents": receipt.get("incidents") or [],
+                    "evidence_problems": evidence_problem_codes(evidence),
+                }
+            )
+        else:
+            records = delivery_evidence_records(con, child["unit_id"])
+            evidence = [record_payload(record) for record in records]
+            projection = project_delivery_v2(evidence, selected_observation_id=None, terminal_end=None)
+            index.append(
+                {
+                    "delivery_id": child["unit_id"],
+                    "purpose": child.get("purpose") or "consultation",
+                    "acquisition_outcome": projection["acquisition_outcome"],
+                    "first_pass": projection["first_pass"],
+                    "unresolved_reason": projection["unresolved_reason"],
+                    "incidents": projection["incidents"],
+                    "evidence_problems": evidence_problem_codes(evidence),
+                }
+            )
+    return index
+
+
+def build_orchestrate_notice(receipt: dict) -> str | None:
+    if not receipt or receipt.get("definition_version") != ORCH_DEF_V2:
+        return None
+    index = receipt.get("deliveries") or []
+    if not index:
+        return None
+    measures = receipt.get("measures") or {}
+    by_outcome = measures.get("by_outcome") or {}
+    effort = receipt.get("effort") or {}
+    groups: list[str] = []
+
+    def ids_for(predicate) -> list[str]:
+        return [entry["delivery_id"] for entry in index if predicate(entry)]
+
+    def id_suffix(ids: list[str]) -> str:
+        if not ids:
+            return ""
+        shown = ids[:5]
+        tail = f", +{len(ids) - len(shown)} more" if len(ids) > len(shown) else ""
+        return " (" + ", ".join(shown) + tail + ")"
+
+    unresolved_ids = ids_for(lambda e: e.get("acquisition_outcome") == "unresolved")
+    lost_ids = ids_for(lambda e: e.get("acquisition_outcome") == "lost")
+    if unresolved_ids:
+        groups.append(f"Unresolved commissions: {len(unresolved_ids)}{id_suffix(unresolved_ids)}.")
+    if lost_ids:
+        groups.append(f"Lost commissions: {len(lost_ids)}{id_suffix(lost_ids)}.")
+    partial_ids = ids_for(lambda e: e.get("acquisition_outcome") == "partial")
+    if partial_ids:
+        groups.append(f"Partial acquisitions: {len(partial_ids)}{id_suffix(partial_ids)}.")
+
+    repairs = measures.get("repairs") or {}
+    by_cause = repairs.get("by_cause") or {}
+    refinement_only_causes = set()
+    for cause in sorted(by_cause):
+        bucket = by_cause[cause]
+        label = ORCH_CAUSE_LABELS.get(cause, cause)
+        incidences = []
+        affected_ids = []
+        for entry in index:
+            for incident in entry.get("incidents") or []:
+                incident_causes = incident.get("causes") or ["unknown_mechanism"]
+                if cause in incident_causes or ("unknown_mechanism" == cause and not incident.get("causes")):
+                    incidences.append((entry, incident))
+                    if entry["delivery_id"] not in affected_ids:
+                        affected_ids.append(entry["delivery_id"])
+        incidents_count = bucket.get("incidents", len(incidences))
+        affected_count = bucket.get("affected_deliveries", len(affected_ids))
+        all_refinement = bool(incidences) and all(incident.get("phase") == "refinement" for _, incident in incidences)
+        clean_original = bool(affected_ids) and all(
+            entry.get("first_pass") == "clean"
+            for entry in index
+            if entry["delivery_id"] in affected_ids
+        )
+        if all_refinement and clean_original:
+            phrase = {
+                "marker_restore": "marker",
+                "collapse_restore": "collapse",
+                "truncation_replace": "truncation",
+                "acquisition_retry": "acquisition retry",
+                "other": "other",
+            }.get(cause, "unknown-mechanism")
+            refinement_only_causes.add(cause)
+            groups.append(
+                f"{incidents_count} {phrase} {'repair' if incidents_count == 1 else 'repairs'} on "
+                f"{affected_count} later refinement{'s' if affected_count != 1 else ''}; original delivery clean."
+            )
+        else:
+            groups.append(
+                f"{label} affected {affected_count} handover{'s' if affected_count != 1 else ''} "
+                f"({incidents_count} documented repair{'s' if incidents_count != 1 else ''})."
+            )
+
+    recovered_unknown_ids = []
+    for entry in index:
+        if entry.get("acquisition_outcome") != "recovered":
+            continue
+        named = any(
+            incident.get("phase") == "initial" and (incident.get("causes") or [])
+            for incident in entry.get("incidents") or []
+        )
+        if not named:
+            recovered_unknown_ids.append(entry["delivery_id"])
+    if recovered_unknown_ids:
+        groups.append(
+            f"{len(recovered_unknown_ids)} recovered deliver{'ies' if len(recovered_unknown_ids) != 1 else 'y'} "
+            f"without an established repair cause{id_suffix(recovered_unknown_ids)}."
+        )
+
+    usable_unknown_ids = ids_for(lambda e: e.get("acquisition_outcome") == "usable_unknown")
+    if usable_unknown_ids:
+        groups.append(
+            f"{len(usable_unknown_ids)} usable answer{'s' if len(usable_unknown_ids) != 1 else ''} "
+            f"with unknown first-pass history{id_suffix(usable_unknown_ids)}."
+        )
+
+    problem_ids = ids_for(lambda e: bool(e.get("evidence_problems")))
+    if problem_ids:
+        codes = sorted(
+            {
+                code
+                for entry in index
+                if entry.get("evidence_problems")
+                for code in entry["evidence_problems"]
+            }
+        )
+        groups.append(
+            f"Measurement evidence problems on {len(problem_ids)} deliver"
+            f"{'ies' if len(problem_ids) != 1 else 'y'}: {', '.join(codes)}{id_suffix(problem_ids)}."
+        )
+
+    if effort.get("coverage") == "unavailable":
+        groups.append(f"Direct execution unavailable ({effort.get('reason')}).")
+    elif effort.get("missing_slices", 0) > 0:
+        groups.append(
+            f"{effort.get('missing_slices')} of {effort.get('expected_slices')} execution slices unavailable."
+        )
+
+    if not groups:
+        return None
+    return " ".join(groups)
+
+
 def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
     observed_at = now_iso()
-    facts = parse_facts(args.facts) or {}
     con = open_store()
     try:
         with transaction(con):
@@ -3138,6 +3828,8 @@ def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
                 raise WevalError(f"round not found: {args.round}")
             if unit["workflow"] != "orchestrate" or unit["kind"] != "round":
                 raise WevalError(f"unit is not an orchestrate round: {args.round}")
+            if unit.get("definition_version") != ORCH_DEF_V2:
+                raise WevalError(f"legacy orchestrate round is not writable under orchestrate/2: {args.round}")
             gate_result = args.gate_result
             if gate_result is None:
                 gate_result = "not_applicable" if unit.get("gates") == "none" else "unknown"
@@ -3151,7 +3843,7 @@ def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
                     f"gate-result is {gate_result}"
                 )
             key = args.key or f"close:{args.round}"
-            facts["gate_result"] = gate_result
+            facts = {"gate_result": gate_result}
             if unit["status"] in ("closed", "abandoned"):
                 res = close_unit(
                     con,
@@ -3167,29 +3859,33 @@ def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
                     "action": res["action"],
                     "round_id": args.round,
                     "unit_id": args.round,
+                    "gate_result": gate_result,
                     "receipt": res["receipt"],
+                    "notice": build_orchestrate_notice(res["receipt"]),
                 }
             open_anchor = latest_invocation_anchor(con, args.round, args.session)
             close_anchor = find_self_anchor(args.session, "weval orchestrate close", args)
             effort, fact = slice_effort(args.round, args.session, open_anchor, close_anchor, args)
+            existing_reports = []
+            for row in con.execute(
+                "SELECT summary FROM execution_facts WHERE unit_id = ? ORDER BY id", (args.round,)
+            ).fetchall():
+                try:
+                    summary_obj = json.loads(row["summary"])
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(summary_obj, dict):
+                    existing_reports.append(summary_obj)
             aggregate = aggregate_effort(
                 con,
                 args.round,
                 current_fact=fact,
                 current_expected=unit["status"] == "open",
             )
-            measures = orchestrate_measures(children_of(con, args.round))
-            contributing = measures.get("contributing_deliveries", 0)
-            if (
-                contributing > 0
-                and aggregate.get("coverage") != "unavailable"
-                and aggregate.get("missing_slices", 0) == 0
-            ):
-                measures["business_tools_per_contributing_delivery"] = round(aggregate["business_tools"] / contributing, 2)
-                measures["agent_active_s_per_contributing_delivery"] = round(aggregate["agent_active_s"] / contributing, 2)
-            else:
-                measures["business_tools_per_contributing_delivery"] = None
-                measures["agent_active_s_per_contributing_delivery"] = None
+            reports = ([fact["summary"]] if fact else []) + existing_reports
+            aggregate = _apply_v2_effort_rules(aggregate, reports)
+            index = build_round_delivery_index(con, args.round)
+            measures = orchestrate_measures_v2(index)
             res = close_unit(
                 con,
                 args.round,
@@ -3199,7 +3895,14 @@ def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
                 effort_override=aggregate,
                 fact_override=fact,
                 key_override=key,
-                receipt_extra={"measures": measures, "gate_result": gate_result},
+                receipt_extra={
+                    "schema": 2,
+                    "definition_version": ORCH_DEF_V2,
+                    "collector_version": ORCH_COLLECTOR_V2,
+                    "gate_result": gate_result,
+                    "deliveries": index,
+                    "measures": measures,
+                },
             )
             return {
                 "enabled": True,
@@ -3208,6 +3911,7 @@ def cmd_orchestrate_close(args: argparse.Namespace) -> dict:
                 "unit_id": args.round,
                 "gate_result": gate_result,
                 "receipt": res["receipt"],
+                "notice": build_orchestrate_notice(res["receipt"]),
             }
     finally:
         con.close()
@@ -3217,13 +3921,122 @@ def cmd_orchestrate(args: argparse.Namespace) -> dict:
     handlers = {
         "open": cmd_orchestrate_open,
         "handover": cmd_orchestrate_handover,
-        "authority": cmd_orchestrate_authority,
-        "receive": cmd_orchestrate_receive,
-        "dispose": cmd_orchestrate_dispose,
+        "resolve": cmd_orchestrate_resolve,
         "suspend": cmd_orchestrate_suspend,
         "close": cmd_orchestrate_close,
     }
     return handlers[args.orchestrate_cmd](args)
+
+
+LEGACY_ORCH_WARNING = "Legacy orchestrate definition; recovery attribution is unreliable and excluded from v2 diagnostics."
+
+
+def refresh_effort_v2(con: sqlite3.Connection, unit_id: str, receipt: dict, opencode_db: str) -> dict | None:
+    original_effort = receipt.get("effort") or {}
+    if original_effort.get("coverage") == "unavailable" or not original_effort.get("provisional"):
+        return None
+    rows = con.execute(
+        "SELECT session_id, left_ms, right_ms, summary FROM execution_facts WHERE unit_id = ? ORDER BY id",
+        (unit_id,),
+    ).fetchall()
+    if not rows:
+        return {"status": "unavailable", "effort": None}
+    db = probe.db_path(opencode_db)
+    if not db.is_file():
+        return {"status": "unavailable", "effort": None}
+    try:
+        con_oc = probe.connect_ro(db)
+    except (SystemExit, OSError, sqlite3.Error):
+        return {"status": "unavailable", "effort": None}
+    fresh_reports: list[dict] = []
+    try:
+        probe.require_schema(con_oc)
+        con_oc.execute("BEGIN")
+        for row in rows:
+            try:
+                summary = json.loads(row["summary"])
+            except (TypeError, ValueError):
+                return {"status": "unavailable", "effort": None}
+            if not isinstance(summary, dict):
+                return {"status": "unavailable", "effort": None}
+            left = row["left_ms"]
+            right = row["right_ms"]
+            summary = dict(summary)
+            summary["session_id"] = row["session_id"]
+            summary["left_ms"] = left
+            summary["right_ms"] = right
+            old_business = int(summary.get("business_tools") or 0)
+            old_measurement = int(summary.get("measurement_calls_in_slice") or 0)
+            try:
+                report = probe.reread_stored_slice(con_oc, summary, left, right, collector_phrases=("weval",))
+            except (SystemExit, OSError, sqlite3.Error):
+                return {"status": "unavailable", "effort": None}
+            if (
+                report.get("business_tools", 0) < old_business
+                or report.get("measurement_calls_in_slice", 0) < old_measurement
+            ):
+                return {"status": "unavailable", "effort": None}
+            fresh_reports.append(report)
+    except (SystemExit, OSError, sqlite3.Error):
+        return {"status": "unavailable", "effort": None}
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            con_oc.rollback()
+        con_oc.close()
+
+    status_totals: dict[str, int] = {}
+    for report in fresh_reports:
+        for name, count in (report.get("business_tool_statuses") or {}).items():
+            status_totals[name] = status_totals.get(name, 0) + count
+    active_ms = sum(r["agent_active_ms"] for r in fresh_reports)
+    elapsed_ms = max(r["right_ms"] for r in fresh_reports) - min(r["left_ms"] for r in fresh_reports)
+    provisional = any(r["coverage"]["provisional"] for r in fresh_reports)
+    unsettled = any(
+        r["coverage"]["provisional"]
+        or r["coverage"].get("unresolved_tool_intervals")
+        or r["coverage"].get("unresolved_assistant_intervals")
+        for r in fresh_reports
+    )
+    any_partial = any(r["coverage"]["intervals"] != "exact_scoped" for r in fresh_reports)
+    anchors_ok = all(r["coverage"]["anchors"] == "exact_scoped" for r in fresh_reports)
+    expected = original_effort.get("expected_slices")
+    if expected is None:
+        expected = max(len(rows), len(fresh_reports))
+    captured = original_effort.get("captured_slices")
+    if captured is None:
+        captured = len(fresh_reports)
+    missing = original_effort.get("missing_slices")
+    if missing is None:
+        missing = max(0, int(expected) - int(captured))
+    fresh = {
+        "coverage": "partial" if (unsettled or any_partial or missing) else "exact_scoped",
+        "scope": "direct_sessions",
+        "anchors": "exact_scoped"
+        if (anchors_ok and original_effort.get("anchors", "exact_scoped") == "exact_scoped")
+        else "partial",
+        "provisional": unsettled,
+        "captured_slices": captured,
+        "expected_slices": expected,
+        "missing_slices": missing,
+        "elapsed_ms": elapsed_ms,
+        "elapsed_s": round(elapsed_ms / 1000.0, 3),
+        "agent_active_ms": active_ms,
+        "agent_active_s": round(active_ms / 1000.0, 3),
+        "business_tools": sum(r["business_tools"] for r in fresh_reports),
+        "business_tool_statuses": status_totals,
+        "measurement_calls": sum(r["measurement_calls_in_slice"] for r in fresh_reports),
+        "attempted_error_no_run": sum(r["attempted_error_no_run"] for r in fresh_reports),
+        "streaming_unstarted": sum(r["streaming_unstarted"] for r in fresh_reports),
+        "assistant_intervals": sum(r["assistant_intervals"] for r in fresh_reports),
+        "tool_intervals": sum(r["tool_intervals"] for r in fresh_reports),
+        "slices": len(fresh_reports),
+        "elapsed_includes_slice_gaps": len(fresh_reports) > 1,
+    }
+    if _fact_overlap(fresh_reports):
+        fresh["agent_active_ms"] = None
+        fresh["agent_active_s"] = None
+        fresh["coverage"] = "partial"
+    return {"status": "provisional" if unsettled else "settled", "effort": fresh}
 
 
 # ---------- history projections: friction and before/after summary ----------
@@ -3236,12 +4049,6 @@ FRICTION_LABELS = {
     "sync_failed": "sync failed",
     "selection_unresolved": "selection unresolved",
     "unknown_execution": "unknown execution",
-    "marker_restore": "marker restoration",
-    "collapse_restore": "collapse restoration",
-    "truncation_replace": "truncation replacement",
-    "acquisition_retry": "acquisition retry",
-    "other_recovery": "other recovery",
-    "lost_delivery": "lost delivery",
 }
 
 
@@ -3271,31 +4078,25 @@ def compute_friction(receipts: list[dict], workflow: str) -> dict:
     if workflow == "hunting":
         unit_kind = "target_cycle"
         parent_kind = "run"
-    elif workflow == "orchestrate":
-        unit_kind = "delivery"
-        parent_kind = "round"
-    else:
-        raise WevalError(f"unknown workflow: {workflow}")
-    units_by_cause: dict[str, set[str]] = {}
-    parents_by_cause: dict[str, set[str]] = {}
-    population_units = 0
-    population_parents: set[str] = set()
+        units_by_cause: dict[str, set[str]] = {}
+        parents_by_cause: dict[str, set[str]] = {}
+        population_units = 0
+        population_parents: set[str] = set()
 
-    def add(cause: str, unit_id: str, parent_id: str | None) -> None:
-        units_by_cause.setdefault(cause, set()).add(unit_id)
-        if parent_id:
-            parents_by_cause.setdefault(cause, set()).add(parent_id)
+        def add(cause: str, unit_id: str, parent_id: str | None) -> None:
+            units_by_cause.setdefault(cause, set()).add(unit_id)
+            if parent_id:
+                parents_by_cause.setdefault(cause, set()).add(parent_id)
 
-    for receipt in receipts:
-        if receipt.get("workflow") != workflow or receipt.get("kind") != unit_kind:
-            continue
-        population_units += 1
-        parent_id = receipt.get("parent_id")
-        if parent_id:
-            population_parents.add(parent_id)
-        unit_id = receipt["unit_id"]
-        facts = receipt.get("facts", {})
-        if workflow == "hunting":
+        for receipt in receipts:
+            if receipt.get("workflow") != workflow or receipt.get("kind") != unit_kind:
+                continue
+            population_units += 1
+            parent_id = receipt.get("parent_id")
+            if parent_id:
+                population_parents.add(parent_id)
+            unit_id = receipt["unit_id"]
+            facts = receipt.get("facts", {})
             selection = facts.get("selection")
             execution = facts.get("execution")
             record = facts.get("record")
@@ -3319,35 +4120,130 @@ def compute_friction(receipts: list[dict], workflow: str) -> dict:
                 add("confirmed_unrecorded", unit_id, parent_id)
             if sync == "failed":
                 add("sync_failed", unit_id, parent_id)
-        else:
-            for observation in receipt.get("observations", []):
-                recovery = observation.get("recovery")
-                if recovery and recovery not in ("none", "unknown"):
-                    cause = recovery if recovery in FRICTION_LABELS else "other_recovery"
-                    add(cause, unit_id, parent_id)
-            if receipt.get("acquisition_outcome") == "lost":
-                add("lost_delivery", unit_id, parent_id)
+        causes = []
+        for cause, units in units_by_cause.items():
+            causes.append({
+                "cause": cause,
+                "label": FRICTION_LABELS.get(cause, cause),
+                "affected_units": len(units),
+                "population_units": population_units,
+                "distinct_parents": len(parents_by_cause.get(cause, set())),
+                "population_parents": len(population_parents),
+                "unit_ids": sorted(units)[:5],
+                "unit_kind": unit_kind,
+                "parent_kind": parent_kind,
+            })
+        causes.sort(key=lambda c: (-c["affected_units"], c["cause"]))
+        return {
+            "enabled": True,
+            "workflow": workflow,
+            "population": {"units": population_units, "parents": len(population_parents), "unit_kind": unit_kind, "parent_kind": parent_kind},
+            "causes": causes,
+        }
+    if workflow != "orchestrate":
+        raise WevalError(f"unknown workflow: {workflow}")
 
+    rounds = [
+        r for r in receipts
+        if r.get("workflow") == "orchestrate" and r.get("kind") == "round"
+    ]
+    eligible = [r for r in rounds if r.get("definition_version") == ORCH_DEF_V2]
+    legacy = [r for r in rounds if r.get("definition_version") != ORCH_DEF_V2]
+    population_units = 0
+    population_parents = len(eligible)
+    partition = {key: 0 for key in OUTCOME_PARTITION}
+    recovered_unknown = 0
+    incidents_total = 0
+    affected_global: set[str] = set()
+    cause_data: dict[str, dict] = {}
+    outcome_data = {name: {"units": set(), "parents": set()} for name in ("lost", "partial", "unresolved")}
+    for r in eligible:
+        parent_id = r["unit_id"]
+        for entry in r.get("deliveries") or []:
+            population_units += 1
+            delivery_id = entry["delivery_id"]
+            outcome = entry.get("acquisition_outcome")
+            if outcome in partition:
+                partition[outcome] += 1
+            else:
+                partition["unresolved"] += 1
+            if outcome in outcome_data:
+                outcome_data[outcome]["units"].add(delivery_id)
+                outcome_data[outcome]["parents"].add(parent_id)
+            incidents = entry.get("incidents") or []
+            if incidents:
+                affected_global.add(delivery_id)
+                incidents_total += len(incidents)
+                for incident in incidents:
+                    causes = incident.get("causes") or ["unknown_mechanism"]
+                    for cause in causes:
+                        cause_key = "unknown_mechanism" if cause == "unknown" else cause
+                        bucket = cause_data.setdefault(cause_key, {"incidents": 0, "units": set(), "parents": set()})
+                        bucket["incidents"] += 1
+                        bucket["units"].add(delivery_id)
+                        bucket["parents"].add(parent_id)
+            if outcome == "recovered":
+                named = any(
+                    incident.get("phase") == "initial" and (incident.get("causes") or [])
+                    for incident in incidents
+                )
+                if not named:
+                    recovered_unknown += 1
     causes = []
-    for cause, units in units_by_cause.items():
+    for cause, bucket in cause_data.items():
         causes.append({
             "cause": cause,
-            "label": FRICTION_LABELS.get(cause, cause),
-            "affected_units": len(units),
+            "label": ORCH_CAUSE_LABELS.get(cause, cause),
+            "incidents": bucket["incidents"],
+            "affected_units": len(bucket["units"]),
             "population_units": population_units,
-            "distinct_parents": len(parents_by_cause.get(cause, set())),
-            "population_parents": len(population_parents),
-            "unit_ids": sorted(units)[:5],
-            "unit_kind": unit_kind,
-            "parent_kind": parent_kind,
+            "distinct_parents": len(bucket["parents"]),
+            "population_parents": population_parents,
+            "unit_ids": sorted(bucket["units"]),
+            "unit_kind": "delivery",
+            "parent_kind": "round",
         })
     causes.sort(key=lambda c: (-c["affected_units"], c["cause"]))
+    outcomes = []
+    for name in ("lost", "partial", "unresolved"):
+        bucket = outcome_data[name]
+        ordered_ids = sorted(bucket["units"])
+        outcomes.append({
+            "outcome": name,
+            "affected_units": len(bucket["units"]),
+            "population_units": population_units,
+            "distinct_parents": len(bucket["parents"]),
+            "population_parents": population_parents,
+            "unit_ids": ordered_ids,
+            "example_ids": ordered_ids[:5],
+        })
     return {
         "enabled": True,
         "workflow": workflow,
-        "population": {"units": population_units, "parents": len(population_parents), "unit_kind": unit_kind, "parent_kind": parent_kind},
+        "definition_version": ORCH_DEF_V2,
+        "excluded_legacy_rounds": len(legacy),
+        "population": {
+            "units": population_units,
+            "parents": population_parents,
+            "unit_kind": "delivery",
+            "parent_kind": "round",
+        },
+        "partition": partition,
+        "recovered_with_unknown_cause": recovered_unknown,
+        "repairs": {"incidents": incidents_total, "affected_deliveries": len(affected_global)},
+        "outcomes": outcomes,
         "causes": causes,
     }
+
+
+REMOVED_ORCH_METRICS = {
+    "business_tools_per_contributing_delivery",
+    "agent_active_s_per_contributing_delivery",
+    "usable_rate_of_resolved",
+    "contributing_deliveries",
+    "dispositions",
+    "recovery_causes",
+}
 
 
 def get_metric(data: dict, path: str) -> object:
@@ -3359,34 +4255,163 @@ def get_metric(data: dict, path: str) -> object:
     return cur
 
 
+def get_orchestrate_counter_metric(data: dict, path: str) -> object:
+    if path in REMOVED_ORCH_METRICS:
+        raise WevalError(f"counter-metric {path} is unavailable under orchestrate/2")
+    cur: object = data
+    for part in path.split("."):
+        if part in REMOVED_ORCH_METRICS:
+            raise WevalError(f"counter-metric {path} is unavailable under orchestrate/2")
+        if not isinstance(cur, dict) or part not in cur:
+            raise WevalError(f"unknown metric: {path}")
+        cur = cur[part]
+    if cur is not None and (isinstance(cur, bool) or not isinstance(cur, (int, float))):
+        raise WevalError(f"counter-metric {path} is not a numeric orchestrate/2 field")
+    return cur
+
+
+def _orchestrate_stats(roots: list[dict]) -> dict:
+    by_outcome = {key: 0 for key in OUTCOME_PARTITION}
+    handed_over = 0
+    recovered_unknown = 0
+    incidents_total = 0
+    affected_deliveries: set[str] = set()
+    by_cause: dict[str, dict] = {}
+    round_kinds: dict[str, int] = {}
+    for root in roots:
+        kind = str(root.get("purpose") or "unknown")
+        round_kinds[kind] = round_kinds.get(kind, 0) + 1
+        for entry in root.get("deliveries") or []:
+            handed_over += 1
+            outcome = entry.get("acquisition_outcome")
+            if outcome not in by_outcome:
+                outcome = "unresolved"
+            by_outcome[outcome] += 1
+            incidents = entry.get("incidents") or []
+            if incidents:
+                affected_deliveries.add(entry["delivery_id"])
+                incidents_total += len(incidents)
+                for incident in incidents:
+                    causes = incident.get("causes") or ["unknown_mechanism"]
+                    for cause in causes:
+                        cause_key = "unknown_mechanism" if cause == "unknown" else cause
+                        bucket = by_cause.setdefault(cause_key, {"incidents": 0, "affected": set()})
+                        bucket["incidents"] += 1
+                        bucket["affected"].add(entry["delivery_id"])
+            if outcome == "recovered":
+                named = any(
+                    incident.get("phase") == "initial" and (incident.get("causes") or [])
+                    for incident in incidents
+                )
+                if not named:
+                    recovered_unknown += 1
+    usable = by_outcome["clean"] + by_outcome["recovered"] + by_outcome["usable_unknown"]
+    return {
+        "handed_over": handed_over,
+        "usable": usable,
+        "by_outcome": by_outcome,
+        "recovered_with_unknown_cause": recovered_unknown,
+        "repairs": {
+            "incidents": incidents_total,
+            "affected_deliveries": len(affected_deliveries),
+            "by_cause": {
+                cause: {"incidents": bucket["incidents"], "affected_deliveries": len(bucket["affected"])}
+                for cause, bucket in sorted(by_cause.items())
+            },
+        },
+        "round_kinds": round_kinds,
+    }
+
+
+def _orchestrate_side_effort(roots: list[dict]) -> dict:
+    available = [r for r in roots if (r.get("effort") or {}).get("coverage") != "unavailable"]
+    provisional_count = sum(1 for r in available if (r.get("effort") or {}).get("provisional") is True)
+    active_roots = [
+        r for r in available
+        if isinstance((r.get("effort") or {}).get("agent_active_ms"), (int, float))
+        and not isinstance((r.get("effort") or {}).get("agent_active_ms"), bool)
+    ]
+    missing_slices = (
+        sum(int((r.get("effort") or {}).get("missing_slices") or 0) for r in available)
+        if available else None
+    )
+    business_tools = (
+        sum(int((r.get("effort") or {}).get("business_tools") or 0) for r in available)
+        if available else None
+    )
+    measurement_calls = (
+        sum(int((r.get("effort") or {}).get("measurement_calls") or 0) for r in available)
+        if available else None
+    )
+    elapsed_ms = (
+        sum(int((r.get("effort") or {}).get("elapsed_ms") or 0) for r in available)
+        if available else None
+    )
+    active_ms = (
+        sum(int((r.get("effort") or {}).get("agent_active_ms") or 0) for r in active_roots)
+        if active_roots else None
+    )
+    if not available:
+        coverage = "unavailable"
+    elif (
+        provisional_count
+        or (missing_slices or 0) > 0
+        or len(active_roots) < len(available)
+        or len(available) < len(roots)
+    ):
+        coverage = "partial"
+    else:
+        coverage = "exact_scoped"
+    return {
+        "scope": "direct_sessions",
+        "coverage": coverage,
+        "available": len(available),
+        "unavailable": len(roots) - len(available),
+        "provisional": provisional_count,
+        "missing_slices": missing_slices,
+        "business_tools": business_tools,
+        "measurement_calls": measurement_calls,
+        "agent_active_ms": active_ms,
+        "agent_active_s": round(active_ms / 1000.0, 3) if active_ms is not None else None,
+        "active_rounds": len(active_roots),
+        "elapsed_ms": elapsed_ms,
+        "elapsed_s": round(elapsed_ms / 1000.0, 3) if elapsed_ms is not None else None,
+    }
+
+
 def summarize_period(receipts: list[dict], workflow: str) -> dict:
     if workflow == "hunting":
         roots = [r for r in receipts if r.get("workflow") == "hunting" and r.get("kind") == "run"]
     elif workflow == "orchestrate":
-        roots = [r for r in receipts if r.get("workflow") == "orchestrate" and r.get("kind") == "round"]
+        roots = [
+            r for r in receipts
+            if r.get("workflow") == "orchestrate"
+            and r.get("kind") == "round"
+            and r.get("definition_version") == ORCH_DEF_V2
+        ]
     else:
         raise WevalError(f"unknown workflow: {workflow}")
     dated = sorted(r.get("closed_at") for r in roots if r.get("closed_at"))
-    available = [r for r in roots if (r.get("effort") or {}).get("coverage") != "unavailable"]
-    business_tools = sum(int((r.get("effort") or {}).get("business_tools") or 0) for r in available)
-    measurement_calls = sum(int((r.get("effort") or {}).get("measurement_calls") or 0) for r in available)
-    active_ms = sum(int((r.get("effort") or {}).get("agent_active_ms") or 0) for r in available)
-    elapsed_ms = sum(int((r.get("effort") or {}).get("elapsed_ms") or 0) for r in available)
-    base = {
-        "sample_size": len(roots),
-        "date_range": {"oldest_closed_at": dated[0] if dated else None, "newest_closed_at": dated[-1] if dated else None},
-        "effort": {
-            "available": len(available),
-            "unavailable": len(roots) - len(available),
-            "business_tools": business_tools,
-            "measurement_calls": measurement_calls,
-            "agent_active_ms": active_ms,
-            "agent_active_s": round(active_ms / 1000.0, 3),
-            "elapsed_ms": elapsed_ms,
-            "elapsed_s": round(elapsed_ms / 1000.0, 3),
-        },
-    }
     if workflow == "hunting":
+        available = [r for r in roots if (r.get("effort") or {}).get("coverage") != "unavailable"]
+        business_tools = sum(int((r.get("effort") or {}).get("business_tools") or 0) for r in available)
+        measurement_calls = sum(int((r.get("effort") or {}).get("measurement_calls") or 0) for r in available)
+        active_ms = sum(int((r.get("effort") or {}).get("agent_active_ms") or 0) for r in available)
+        elapsed_ms = sum(int((r.get("effort") or {}).get("elapsed_ms") or 0) for r in available)
+        base = {
+            "sample_size": len(roots),
+            "date_range": {"oldest_closed_at": dated[0] if dated else None, "newest_closed_at": dated[-1] if dated else None},
+            "effort": {
+                "available": len(available),
+                "unavailable": len(roots) - len(available),
+                "business_tools": business_tools,
+                "measurement_calls": measurement_calls,
+                "agent_active_ms": active_ms,
+                "agent_active_s": round(active_ms / 1000.0, 3),
+                "elapsed_ms": elapsed_ms,
+                "elapsed_s": round(elapsed_ms / 1000.0, 3),
+            },
+        }
         selection: dict[str, int] = {k: 0 for k in SELECTIONS}
         execution: dict[str, int] = {k: 0 for k in EXECUTIONS}
         record: dict[str, int] = {k: 0 for k in RECORD_STATUSES}
@@ -3417,39 +4442,35 @@ def summarize_period(receipts: list[dict], workflow: str) -> dict:
             "agent_active_s_per_confirmed_send": round((active_ms / 1000.0) / confirmed, 2) if (confirmed and available) else None,
         })
         return out
-    # orchestrate
-    totals = {"handed_over": 0, "usable": 0, "resolved": 0, "clean": 0, "recovered": 0, "partial": 0,
-              "lost": 0, "unresolved": 0, "withdrawn": 0, "open_deliveries": 0, "contributing_deliveries": 0}
-    by_outcome = {k: 0 for k in ("clean", "recovered", "partial", "lost", "unresolved", "withdrawn")}
-    dispositions: dict[str, int] = {}
-    recovery_causes: dict[str, int] = {}
-    for r in roots:
-        m = r.get("measures", {})
-        for key in totals:
-            totals[key] += int(m.get(key) or 0)
-        for k, v in m.get("by_outcome", {}).items():
-            by_outcome[k] = by_outcome.get(k, 0) + int(v)
-        for k, v in m.get("dispositions", {}).items():
-            dispositions[k] = dispositions.get(k, 0) + int(v)
-        for k, v in m.get("recovery_causes", {}).items():
-            recovery_causes[k] = recovery_causes.get(k, 0) + int(v)
-    usable = totals["usable"]
-    handed = totals["handed_over"]
-    resolved = totals["resolved"]
-    contributing = totals["contributing_deliveries"]
-    out = dict(base)
-    out.update(totals)
-    out.update({
-        "by_outcome": by_outcome,
-        "dispositions": dispositions,
-        "recovery_causes": recovery_causes,
+    stats = _orchestrate_stats(roots)
+    handed = stats["handed_over"]
+    usable = stats["usable"]
+    workflow_sigs = sorted({r.get("workflow_signature") or r.get("workflow") or "unknown" for r in roots})
+    if not workflow_sigs:
+        workflow_sigs = ["unknown"]
+    collector_versions = sorted({r.get("collector_version") or "unknown" for r in roots})
+    if not collector_versions:
+        collector_versions = ["unknown"]
+    workflow_signature = workflow_sigs[0] if len(workflow_sigs) == 1 else "mixed"
+    collector_version = collector_versions[0] if len(collector_versions) == 1 else "mixed"
+    return {
+        "sample_size": len(roots),
+        "date_range": {"oldest_closed_at": dated[0] if dated else None, "newest_closed_at": dated[-1] if dated else None},
+        "handed_over": handed,
+        "usable": usable,
+        "by_outcome": stats["by_outcome"],
         "usable_rate_of_handed_over": round(usable / handed, 4) if handed else None,
-        "clean_first_pass_rate": round(totals["clean"] / handed, 4) if handed else None,
-        "usable_rate_of_resolved": round(usable / resolved, 4) if resolved else None,
-        "business_tools_per_contributing_delivery": round(business_tools / contributing, 2) if (contributing and available) else None,
-        "agent_active_s_per_contributing_delivery": round((active_ms / 1000.0) / contributing, 2) if (contributing and available) else None,
-    })
-    return out
+        "clean_first_pass_rate": round(stats["by_outcome"]["clean"] / handed, 4) if handed else None,
+        "repairs": stats["repairs"],
+        "recovered_with_unknown_cause": stats["recovered_with_unknown_cause"],
+        "round_kinds": stats["round_kinds"],
+        "definition_version": ORCH_DEF_V2,
+        "workflow_signature": workflow_signature,
+        "workflow_signatures": workflow_sigs,
+        "collector_version": collector_version,
+        "collector_versions": collector_versions,
+        "effort": _orchestrate_side_effort(roots),
+    }
 
 
 def cmd_friction(args: argparse.Namespace) -> dict:
@@ -3470,27 +4491,63 @@ def cmd_compare(args: argparse.Namespace) -> dict:
         receipts = load_closed_receipts(con, args.workflow)
     finally:
         con.close()
-    if args.purpose:
-        receipts = [r for r in receipts if r.get("purpose") == args.purpose]
-    before = []
-    after = []
-    for receipt in receipts:
-        closed_ms = iso_to_ms(receipt.get("closed_at"))
-        if closed_ms is None:
-            continue
-        if closed_ms < boundary_ms:
-            before.append(receipt)
-        else:
-            after.append(receipt)
+    legacy_before = 0
+    legacy_after = 0
+    if args.workflow == "orchestrate":
+        rounds = [
+            r for r in receipts
+            if r.get("workflow") == "orchestrate" and r.get("kind") == "round"
+        ]
+        if args.purpose:
+            rounds = [r for r in rounds if r.get("purpose") == args.purpose]
+        before = []
+        after = []
+        for receipt in rounds:
+            closed_ms = iso_to_ms(receipt.get("closed_at"))
+            if closed_ms is None:
+                continue
+            if receipt.get("definition_version") != ORCH_DEF_V2:
+                if closed_ms < boundary_ms:
+                    legacy_before += 1
+                else:
+                    legacy_after += 1
+                continue
+            if closed_ms < boundary_ms:
+                before.append(receipt)
+            else:
+                after.append(receipt)
+    else:
+        if args.purpose:
+            receipts = [r for r in receipts if r.get("purpose") == args.purpose]
+        before = []
+        after = []
+        for receipt in receipts:
+            closed_ms = iso_to_ms(receipt.get("closed_at"))
+            if closed_ms is None:
+                continue
+            if closed_ms < boundary_ms:
+                before.append(receipt)
+            else:
+                after.append(receipt)
     before_summary = summarize_period(before, args.workflow)
     after_summary = summarize_period(after, args.workflow)
+    if args.workflow == "orchestrate":
+        before_summary["excluded_legacy_rounds"] = legacy_before
+        after_summary["excluded_legacy_rounds"] = legacy_after
     counter = None
     if args.counter_metric:
-        counter = {
-            "metric": args.counter_metric,
-            "before": get_metric(before_summary, args.counter_metric),
-            "after": get_metric(after_summary, args.counter_metric),
-        }
+        if args.workflow == "orchestrate":
+            counter = {
+                "metric": args.counter_metric,
+                "before": get_orchestrate_counter_metric(before_summary, args.counter_metric),
+                "after": get_orchestrate_counter_metric(after_summary, args.counter_metric),
+            }
+        else:
+            counter = {
+                "metric": args.counter_metric,
+                "before": get_metric(before_summary, args.counter_metric),
+                "after": get_metric(after_summary, args.counter_metric),
+            }
     definitions = (
         {
             "execution_rate": "confirmed_new_sends / proceed_cycles (pooled)",
@@ -3501,11 +4558,11 @@ def cmd_compare(args: argparse.Namespace) -> dict:
         else {
             "usable_rate_of_handed_over": "usable / handed_over (pooled)",
             "clean_first_pass_rate": "clean / handed_over (pooled)",
-            "usable_rate_of_resolved": "usable / (usable + partial + lost) (pooled)",
-            "business_tools_per_contributing_delivery": "sum business_tools / contributing_deliveries over effort-covered rounds",
+            "repairs.incidents": "documented remedial episodes pooled over closed orchestrate/2 rounds",
+            "repairs.affected_deliveries": "distinct deliveries with at least one documented repair",
         }
     )
-    return {
+    result = {
         "enabled": True,
         "workflow": args.workflow,
         "purpose": args.purpose,
@@ -3517,6 +4574,11 @@ def cmd_compare(args: argparse.Namespace) -> dict:
         "definitions": definitions,
         "note": "Descriptive counts over comparable closed units; no significance or causal claim; inspect coverage and trade-offs.",
     }
+    if args.workflow == "orchestrate":
+        result["definition_version"] = ORCH_DEF_V2
+        result["excluded_legacy_rounds"] = legacy_before + legacy_after
+        result["excluded_legacy_rounds_by_side"] = {"before": legacy_before, "after": legacy_after}
+    return result
 
 
 # ---------- explicit content-free receipt export ----------
@@ -3539,28 +4601,90 @@ def render_export_markdown(workflow: str, exported_at: str, units: list[dict], s
     ]
     if since or until:
         lines.append(f"Window: since={since or '—'} until={until or '—'}")
+    if workflow == "orchestrate":
+        legacy_count = sum(
+            1
+            for item in units
+            if (item.get("receipt") or {}).get("definition_version") != ORCH_DEF_V2
+        )
+        if legacy_count:
+            lines.append(
+                f"Warning: {legacy_count} legacy orchestrate root{f's' if legacy_count != 1 else ''} present; "
+                "legacy recovery attribution is unreliable and excluded from v2 diagnostics."
+            )
     lines.append("")
     for item in units:
         root = item["receipt"]
         root_id = root.get("unit_id", "")
         lines.append(f"## {root.get('closed_at', '')} · {root_id} · {root.get('kind', '')} · {root.get('status', '')}")
         lines.append("")
+        definition = root.get("definition_version")
+        if workflow == "orchestrate":
+            lines.append(f"- definition: {definition or 'legacy'}")
         lines.append(f"- outcome: {root.get('outcome')}")
         if root.get("purpose"):
             lines.append(f"- purpose: {root['purpose']}")
         if workflow == "orchestrate" and root.get("gate_result"):
             lines.append(f"- gate: {root['gate_result']}")
         effort = root.get("effort") or {}
-        if effort.get("coverage") == "unavailable":
+        if workflow == "orchestrate" and definition == ORCH_DEF_V2:
+            if effort.get("coverage") == "unavailable":
+                lines.append(f"- direct execution effort: unavailable ({effort.get('reason')})")
+            else:
+                lines.append(
+                    f"- direct execution effort: {effort.get('business_tools')} business tools, "
+                    f"{effort.get('measurement_calls')} measurement calls, {effort.get('agent_active_s')}s active, "
+                    f"{effort.get('elapsed_s')}s elapsed, {effort.get('captured_slices')}/{effort.get('expected_slices')} slices, "
+                    f"coverage {effort.get('coverage')}"
+                    + (" · provisional" if effort.get("provisional") else "")
+                )
+            m = root.get("measures") or {}
+            by = m.get("by_outcome") or {}
+            repairs = m.get("repairs") or {}
+            lines.append(
+                f"- deliveries: {m.get('usable', 0)}/{m.get('handed_over', 0)} usable · "
+                f"clean {by.get('clean', 0)} · recovered {by.get('recovered', 0)} · "
+                f"usable_unknown {by.get('usable_unknown', 0)} · partial {by.get('partial', 0)} · "
+                f"lost {by.get('lost', 0)} · unresolved {by.get('unresolved', 0)} · withdrawn {by.get('withdrawn', 0)}"
+            )
+            cause_txt = ", ".join(
+                f"{cause}={bucket.get('incidents', 0)} incidents/{bucket.get('affected_deliveries', 0)} deliveries"
+                for cause, bucket in sorted((repairs.get("by_cause") or {}).items())
+            )
+            lines.append(
+                f"- documented repairs: {repairs.get('incidents', 0)} incidents on "
+                f"{repairs.get('affected_deliveries', 0)} deliveries"
+                + (f" ({cause_txt})" if cause_txt else "")
+            )
+            lines.append(f"- recovered with unknown cause: {m.get('recovered_with_unknown_cause', 0)}")
+        elif effort.get("coverage") == "unavailable":
             lines.append(f"- effort: unavailable ({effort.get('reason')})")
         else:
+            label = "effort (legacy)" if workflow == "orchestrate" else "effort"
             lines.append(
-                f"- effort: {effort.get('business_tools')} business tools, {effort.get('measurement_calls')} measurement calls, "
+                f"- {label}: {effort.get('business_tools')} business tools, {effort.get('measurement_calls')} measurement calls, "
                 f"{effort.get('elapsed_s')}s elapsed, {effort.get('agent_active_s')}s active, coverage {effort.get('coverage')}"
             )
-        m = root.get("measures")
-        if m:
-            lines.append("- measures: `" + json.dumps(strip_internal(m), sort_keys=True, ensure_ascii=False) + "`")
+        if workflow == "orchestrate" and definition != ORCH_DEF_V2:
+            m = root.get("measures") or {}
+            by = m.get("by_outcome") or {}
+            usable = m.get("usable")
+            if usable is None:
+                usable = int(by.get("clean", 0)) + int(by.get("recovered", 0))
+            handed = m.get("handed_over")
+            clean = m.get("clean")
+            if clean is None:
+                clean = by.get("clean", 0)
+            recovered = m.get("recovered")
+            if recovered is None:
+                recovered = by.get("recovered", 0)
+            lines.append(
+                f"- deliveries (legacy): usable={usable}/{handed} · clean={clean} · recovered={recovered}"
+            )
+        elif workflow != "orchestrate":
+            m = root.get("measures")
+            if m:
+                lines.append("- measures: `" + json.dumps(strip_internal(m), sort_keys=True, ensure_ascii=False) + "`")
         children = item.get("children", [])
         if children:
             lines.append(f"- children ({len(children)}):")
@@ -3572,13 +4696,27 @@ def render_export_markdown(workflow: str, exported_at: str, units: list[dict], s
                         f" · selection={f.get('selection')} · execution={f.get('execution')} · record={f.get('record')}"
                         f" · sync={f.get('sync')}"
                     )
+                elif child.get("as_of_parent_close"):
+                    proj = child.get("projection") or {}
+                    lines.append(
+                        f"  - {child.get('unit_id')} · {child.get('kind')} · unresolved_at_parent_close "
+                        f"(as_of_parent_close) · outcome={proj.get('acquisition_outcome')} · "
+                        f"first_pass={proj.get('first_pass')} · reason={proj.get('unresolved_reason')}"
+                    )
+                elif child.get("definition_version") == ORCH_DEF_V2:
+                    lines.append(
+                        f"  - {child.get('closed_at', '')} · {child.get('unit_id')} · {child.get('kind')} · "
+                        f"{child.get('outcome')} · purpose={child.get('purpose')} · first_pass={child.get('first_pass')} · "
+                        f"incidents={len(child.get('incidents') or [])}"
+                    )
+                elif workflow == "orchestrate":
+                    lines.append(
+                        f"  - {child.get('closed_at', '')} · {child.get('unit_id')} · {child.get('kind')} · "
+                        f"{child.get('outcome')} (legacy)"
+                    )
                 else:
-                    obs = child.get("observations", [])
-                    recovery = sorted({o.get("recovery") for o in obs if o.get("recovery") not in (None, "none", "unknown")})
                     lines.append(
                         f"  - {child.get('closed_at', '')} · {child.get('unit_id')} · {child.get('kind')} · {child.get('outcome')}"
-                        f" · disposition={child.get('disposition')} · observations={len(obs)}"
-                        + (f" · recovery={','.join(recovery)}" if recovery else "")
                     )
         lines.append("")
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -3597,33 +4735,67 @@ def cmd_export(args: argparse.Namespace) -> dict:
     con = open_read_store_required()
     try:
         all_receipts = load_closed_receipts(con, workflow)
+        root_kind = "run" if workflow == "hunting" else "round"
+        roots = [r for r in all_receipts if r.get("kind") == root_kind]
+        selected_roots = []
+        for root in roots:
+            ms = iso_to_ms(root.get("closed_at"))
+            if ms is None:
+                continue
+            if since_ms is not None and ms < since_ms:
+                continue
+            if until_ms is not None and ms > until_ms:
+                continue
+            selected_roots.append(root)
+        selected_roots.sort(key=lambda r: (r.get("closed_at") or "", r.get("unit_id") or ""))
+        children_by_parent: dict[str, list[dict]] = {}
+        for receipt in all_receipts:
+            parent = receipt.get("parent_id")
+            if parent:
+                children_by_parent.setdefault(parent, []).append(receipt)
+        units = []
+        for root in selected_roots:
+            children = sorted(
+                children_by_parent.get(root["unit_id"], []),
+                key=lambda r: (r.get("closed_at") or "", r.get("unit_id") or ""),
+            )
+            child_entries = [strip_internal(c) for c in children]
+            if workflow == "orchestrate" and root.get("definition_version") == ORCH_DEF_V2:
+                max_seq = root.get("_seq")
+                closed_ids = {c.get("unit_id") for c in children}
+                for child in children_of(con, root["unit_id"]):
+                    if child.get("kind") != "delivery":
+                        continue
+                    if child["unit_id"] in closed_ids and child.get("receipt"):
+                        continue
+                    records = delivery_evidence_records(con, child["unit_id"], max_seq=max_seq)
+                    evidence = [record_payload(record) for record in records]
+                    projection = project_delivery_v2(evidence, selected_observation_id=None, terminal_end=None)
+                    child_entries.append(
+                        {
+                            "as_of_parent_close": True,
+                            "definition_version": ORCH_DEF_V2,
+                            "unit_id": child["unit_id"],
+                            "kind": "delivery",
+                            "purpose": child.get("purpose"),
+                            "parent_id": root["unit_id"],
+                            "status": "unresolved_at_parent_close",
+                            "projection": strip_internal(
+                                {
+                                    **projection,
+                                    "delivery_id": child["unit_id"],
+                                    "purpose": child.get("purpose"),
+                                    "handed_over_at": child.get("opened_at"),
+                                }
+                            ),
+                        }
+                    )
+            item = {"receipt": strip_internal(root), "children": child_entries}
+            if workflow == "orchestrate":
+                item["definition_version"] = root.get("definition_version") or "legacy"
+            units.append(item)
     finally:
         con.close()
-    root_kind = "run" if workflow == "hunting" else "round"
-    roots = [r for r in all_receipts if r.get("kind") == root_kind]
-    selected_roots = []
-    for root in roots:
-        ms = iso_to_ms(root.get("closed_at"))
-        if ms is None:
-            continue
-        if since_ms is not None and ms < since_ms:
-            continue
-        if until_ms is not None and ms > until_ms:
-            continue
-        selected_roots.append(root)
-    selected_roots.sort(key=lambda r: (r.get("closed_at") or "", r.get("unit_id") or ""))
-    children_by_parent: dict[str, list[dict]] = {}
-    for receipt in all_receipts:
-        parent = receipt.get("parent_id")
-        if parent:
-            children_by_parent.setdefault(parent, []).append(receipt)
-    units = []
-    for root in selected_roots:
-        children = sorted(
-            children_by_parent.get(root["unit_id"], []),
-            key=lambda r: (r.get("closed_at") or "", r.get("unit_id") or ""),
-        )
-        units.append({"receipt": strip_internal(root), "children": [strip_internal(c) for c in children]})
     out_dir = Path(args.out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     exported_at = now_iso()
@@ -3707,6 +4879,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     rep = sub.add_parser("report", help="show a unit receipt or live state")
     rep.add_argument("unit")
+    rep.add_argument("--opencode-db", default=None)
 
     hist = sub.add_parser("history", help="list recent closed units")
     hist.add_argument("--workflow", default=None)
@@ -3780,42 +4953,29 @@ def build_parser() -> argparse.ArgumentParser:
     oh.add_argument("--round", required=True)
     oh.add_argument("--session", required=True)
     oh.add_argument("--brief", required=True)
-    oh.add_argument("--role", default=None)
-    oh.add_argument("--model", default=None)
     oh.add_argument("--purpose", default=None)
-    oh.add_argument("--channel", default="paste")
+    oh.add_argument("--channel", default="paste", choices=("paste", "file"))
+    oh.add_argument("--profile", default=None)
     oh.add_argument("--key", default=None)
 
-    orc = osub.add_parser("receive", help="import an arrival/receipt/file observation for a delivery")
-    orc.add_argument("--delivery", required=True)
-    orc.add_argument("--session", required=True)
-    orc.add_argument("--file", default=None)
-    orc.add_argument("--receipt", default=None)
-    orc.add_argument("--arrival", default=None, choices=ARRIVALS)
-    orc.add_argument("--acquisition", default=None, choices=ACQUISITIONS)
-    orc.add_argument("--contract", default=None, choices=CONTRACTS)
-    orc.add_argument("--recovery", default=None, choices=RECOVERIES)
-    orc.add_argument("--authority", default=None, choices=AUTHORITIES)
-    orc.add_argument("--cause", default=None)
-    orc.add_argument("--key", default=None)
-
-    oa = osub.add_parser("authority", help="record the authority decision for an existing observation")
-    oa.add_argument("--delivery", required=True)
-    oa.add_argument("--session", required=True)
-    oa.add_argument("--observation", default=None)
-    oa.add_argument("--file", default=None)
-    oa.add_argument("--receipt", default=None)
-    oa.add_argument("--authority", required=True, choices=("accepted", "candidate", "superseded"))
-    oa.add_argument("--key", default=None)
-
-    od = osub.add_parser("dispose", help="record the integration disposition and close the delivery")
-    od.add_argument("--delivery", required=True)
-    od.add_argument("--session", required=True)
-    od.add_argument("--disposition", required=True, choices=DISPOSITIONS)
-    od.add_argument("--withdrawn", action="store_true")
-    od.add_argument("--final", action="store_true", help="close a finally undecided delivery at round close")
-    od.add_argument("--facts", default=None)
-    od.add_argument("--key", default=None)
+    orr = osub.add_parser("resolve", help="save evidence for or resolve the settled version of a delivery")
+    orr.add_argument("--delivery", required=True)
+    orr.add_argument("--session", required=True)
+    orr.add_argument("--file", default=None)
+    orr.add_argument("--receipt", default=None)
+    orr.add_argument("--route", default=None, choices=("paste", "owner_file", "rebuilt", "other"))
+    orr.add_argument("--stage", default="unknown", choices=ORCH_STAGES)
+    orr.add_argument("--repair", action="append", default=None, choices=REPAIR_CAUSES)
+    orr.add_argument("--first-file", default=None)
+    orr.add_argument("--first-receipt", default=None)
+    orr.add_argument("--first-route", default=None, choices=("paste", "owner_file", "rebuilt", "other"))
+    orr.add_argument("--first-repair", action="append", default=None, choices=REPAIR_CAUSES)
+    orr.add_argument("--acquisition", default=None, choices=ACQUISITIONS)
+    orr.add_argument("--contract", default=None, choices=CONTRACTS)
+    orr.add_argument("--save", action="store_true")
+    orr.add_argument("--use", default=None)
+    orr.add_argument("--end", default=None, choices=ORCH_ENDS)
+    orr.add_argument("--key", default=None)
 
     osus = osub.add_parser("suspend", help="capture this invocation's slice and suspend a round")
     osus.add_argument("--round", required=True)
@@ -3829,7 +4989,6 @@ def build_parser() -> argparse.ArgumentParser:
     oc.add_argument("--session", required=True)
     oc.add_argument("--outcome", required=True, choices=ORCH_OUTCOMES)
     oc.add_argument("--gate-result", default=None, choices=GATE_RESULTS)
-    oc.add_argument("--facts", default=None)
     oc.add_argument("--key", default=None)
     oc.add_argument("--opencode-db", default=None)
 
@@ -3918,41 +5077,522 @@ def render_hunting(result: dict, args: argparse.Namespace) -> str:
     return json.dumps(result, indent=2, sort_keys=True)
 
 
+def format_active(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "unavailable"
+    value = float(seconds)
+    if value >= 3600:
+        hours = int(value // 3600)
+        minutes = int((value % 3600) // 60)
+        return f"{hours}h{minutes:02d}"
+    if value >= 60:
+        minutes = int(value // 60)
+        secs = int(value % 60)
+        return f"{minutes}m{secs:02d}"
+    return f"{value:g}s"
+
+
+def direct_envelope_text(effort: dict | None, label: str = "direct") -> str:
+    effort = effort or {}
+    if effort.get("coverage") == "unavailable":
+        return f"{label}: unavailable ({effort.get('reason')})"
+    parts = [
+        f"{format_active(effort.get('agent_active_s'))} active",
+        f"{effort.get('business_tools')} business tools",
+        f"{effort.get('measurement_calls')} measurement calls",
+        f"{effort.get('captured_slices')}/{effort.get('expected_slices')} slices",
+    ]
+    if effort.get("provisional"):
+        parts.append("provisional")
+    elif effort.get("coverage") == "partial":
+        parts.append("partial")
+    if effort.get("anchors") == "partial":
+        parts.append("anchors partial")
+    return f"{label}: " + " · ".join(parts)
+
+
 def render_orchestrate(result: dict, args: argparse.Namespace) -> str:
     cmd = getattr(args, "orchestrate_cmd", None)
     if cmd == "open":
         if not result.get("enabled"):
-            return f"disabled ({result.get('reason')}) — no measurement written"
+            warning = result.get("warning")
+            base = f"disabled ({result.get('reason')}) — no measurement written"
+            return base + (f" · {warning}" if warning else "")
         if result.get("action") == "opened":
-            return f"orchestrate round {result['round_id']} opened (kind={result.get('purpose')}, gates={result.get('gates')}, reason={result.get('reason')})"
-        return f"orchestrate round {result['round_id']} {result.get('action')} (reason={result.get('reason')})"
+            return (
+                f"orchestrate round {result['round_id']} opened "
+                f"(kind={result.get('purpose')}, gates={result.get('gates')}, reason={result.get('reason')})"
+            )
+        line = f"orchestrate round {result['round_id']} {result.get('action')} (reason={result.get('reason')})"
+        pending = result.get("pending_deliveries") or []
+        if pending:
+            pending_txt = ", ".join(
+                f"{p['delivery_id']}" + (f" ({p['brief_name']})" if p.get("brief_name") else "")
+                for p in pending
+            )
+            line += f" · pending: {pending_txt}"
+        return line
     if cmd == "handover":
-        return f"orchestrate delivery {result['delivery_id']} registered under {result['round_id']} (purpose={result.get('purpose')}, profile={'present' if result.get('profile_present') else 'missing'})"
-    if cmd == "receive":
-        o = result["observation"]
-        return f"orchestrate delivery {result['delivery_id']}: {result.get('action')} · arrival={o['arrival']} · acquisition={o['acquisition']} · contract={o['contract']} · recovery={o['recovery']} · authority={o['authority']} · so_far={result.get('delivery_outcome_so_far')}"
-    if cmd == "authority":
+        return (
+            f"orchestrate delivery {result['delivery_id']} registered under {result['round_id']} "
+            f"(purpose={result.get('purpose')}, profile={'present' if result.get('profile_present') else 'missing'})"
+        )
+    if cmd == "resolve":
+        r = result.get("receipt")
+        if r:
+            return (
+                f"orchestrate delivery {result['delivery_id']}: {result.get('action')} · "
+                f"{r.get('acquisition_outcome')} · first_pass={r.get('first_pass')} · usable={r.get('usable')}"
+            )
         return (
             f"orchestrate delivery {result['delivery_id']}: {result.get('action')} · "
-            f"observation={result.get('observation_id')} · authority={result.get('authority')} · "
-            f"so_far={result.get('delivery_outcome_so_far')}"
+            f"observation={result.get('observation_id')} · stage={result.get('stage')} · "
+            f"acquisition={result.get('acquisition')} · contract={result.get('contract')} · "
+            f"remediation={result.get('remediation')}"
         )
-    if cmd == "dispose":
-        r = result.get("receipt")
-        if not r:
-            return f"orchestrate delivery {result['delivery_id']}: {result.get('action')}"
-        return f"orchestrate delivery {result['delivery_id']}: {result.get('acquisition_outcome')} · disposition={r.get('disposition')} · observations={len(r.get('observations', []))}"
     if cmd == "suspend":
         return f"orchestrate round {result['round_id']}: suspended · {short_effort(result.get('effort'))}"
     if cmd == "close":
         r = result["receipt"]
-        m = r.get("measures", {})
-        return (
-            f"orchestrate round {r['unit_id']}: {r['status']} · outcome={r['outcome']} · gates={r.get('gate_result')} · "
-            f"{m.get('usable', 0)}/{m.get('handed_over', 0)} usable ({m.get('clean', 0)} clean, {m.get('recovered', 0)} recovered) · "
-            f"contributing={m.get('contributing_deliveries', 0)} · {short_effort(r.get('effort'))}"
-        )
+        m = r.get("measures") or {}
+        by = m.get("by_outcome") or {}
+        handed = m.get("handed_over", 0)
+        usable = m.get("usable", 0)
+        if handed == 0:
+            first = f"round {r['unit_id']} · no handovers"
+        else:
+            first = f"round {r['unit_id']} · {usable}/{handed} usable"
+            all_clean = by.get("clean", 0) == usable and usable == handed
+            if not all_clean:
+                pieces = []
+                if by.get("clean", 0):
+                    pieces.append(f"{by['clean']} clean")
+                if by.get("recovered", 0):
+                    pieces.append(f"{by['recovered']} recovered")
+                if by.get("usable_unknown", 0):
+                    pieces.append(f"{by['usable_unknown']} unknown first pass")
+                for key, label in (
+                    ("partial", "partial"),
+                    ("lost", "lost"),
+                    ("unresolved", "unresolved"),
+                    ("withdrawn", "withdrawn"),
+                ):
+                    if by.get(key, 0):
+                        pieces.append(f"{by[key]} {label}")
+                if pieces:
+                    first += " · " + ", ".join(pieces)
+        lines = [first]
+        if result.get("notice"):
+            lines.append(f"notice: {result['notice']}")
+        lines.append(direct_envelope_text(r.get("effort"), "direct"))
+        return "\n".join(lines)
     return json.dumps(result, indent=2, sort_keys=True)
+
+
+def _render_v2_round_report(result: dict) -> str:
+    receipt = result["receipt"]
+    m = receipt.get("measures") or {}
+    by = m.get("by_outcome") or {}
+    index = receipt.get("deliveries") or []
+    lines = [
+        f"orchestrate/2 round {receipt.get('unit_id')} · {receipt.get('status')} · "
+        f"outcome={receipt.get('outcome')} · kind={receipt.get('purpose')} · "
+        f"gates={receipt.get('gate_result')} · closed={receipt.get('closed_at')}"
+    ]
+    lines.append(
+        f"handovers: {m.get('handed_over', 0)} · usable={m.get('usable', 0)}/{m.get('handed_over', 0)} · "
+        f"usable_rate_of_handed_over={m.get('usable_rate_of_handed_over')} · "
+        f"clean_first_pass_rate={m.get('clean_first_pass_rate')} · "
+        f"clean {by.get('clean', 0)} · recovered {by.get('recovered', 0)} · "
+        f"usable_unknown {by.get('usable_unknown', 0)} · partial {by.get('partial', 0)} · "
+        f"lost {by.get('lost', 0)} · unresolved {by.get('unresolved', 0)} · withdrawn {by.get('withdrawn', 0)}"
+    )
+    lines.append(
+        f"open_deliveries={m.get('open_deliveries', 0)} · "
+        f"recovered_with_unknown_cause={m.get('recovered_with_unknown_cause', 0)}"
+    )
+    repairs = m.get("repairs") or {}
+    by_cause = repairs.get("by_cause") or {}
+    if repairs.get("incidents", 0):
+        lines.append(
+            f"documented repairs: {repairs.get('incidents', 0)} incidents on "
+            f"{repairs.get('affected_deliveries', 0)} deliveries"
+        )
+        for cause, bucket in sorted(by_cause.items()):
+            affected_ids = [
+                entry["delivery_id"]
+                for entry in index
+                if any(
+                    (cause in (incident.get("causes") or []))
+                    or (cause == "unknown_mechanism" and not incident.get("causes"))
+                    for incident in entry.get("incidents") or []
+                )
+            ]
+            lines.append(
+                f"  {ORCH_CAUSE_LABELS.get(cause, cause)}: {bucket.get('incidents', 0)} incidents · "
+                f"{bucket.get('affected_deliveries', 0)} deliveries · {', '.join(affected_ids)}"
+            )
+    else:
+        lines.append(f"documented repairs: none in {m.get('handed_over', 0)} measured handovers")
+    for outcome in ("unresolved", "lost", "partial"):
+        ids = [entry["delivery_id"] for entry in index if entry.get("acquisition_outcome") == outcome]
+        if ids:
+            lines.append(f"{outcome} deliveries: {', '.join(ids)}")
+    problem_ids = [entry["delivery_id"] for entry in index if entry.get("evidence_problems")]
+    if problem_ids:
+        codes = sorted(
+            {
+                code
+                for entry in index
+                if entry.get("evidence_problems")
+                for code in entry["evidence_problems"]
+            }
+        )
+        lines.append(f"evidence problems: {', '.join(codes)} on {', '.join(problem_ids)}")
+    effort = receipt.get("effort") or {}
+    if effort.get("coverage") == "unavailable":
+        lines.append(f"close snapshot direct: unavailable ({effort.get('reason')})")
+    else:
+        lines.append(
+            "close snapshot direct: "
+            f"{format_active(effort.get('agent_active_s'))} active · "
+            f"elapsed {format_active(effort.get('elapsed_s'))}"
+            + (" (includes slice gaps)" if effort.get("elapsed_includes_slice_gaps") else "")
+            + f" · {effort.get('business_tools')} business tools · "
+            f"{effort.get('measurement_calls')} measurement calls · "
+            f"{effort.get('captured_slices')}/{effort.get('expected_slices')} slices "
+            f"(missing {effort.get('missing_slices')}) · anchors {effort.get('anchors')} · "
+            f"coverage {effort.get('coverage')}"
+            + (" · provisional (original close snapshot)" if effort.get("provisional") else "")
+        )
+    refresh = result.get("effort_refresh")
+    if refresh is not None:
+        fresh = refresh.get("effort")
+        status = refresh.get("status")
+        if fresh:
+            lines.append(
+                f"refreshed direct ({status}; original close was provisional): "
+                f"{format_active(fresh.get('agent_active_s'))} active · "
+                f"elapsed {format_active(fresh.get('elapsed_s'))}"
+                + (" (includes slice gaps)" if fresh.get("elapsed_includes_slice_gaps") else "")
+                + f" · {fresh.get('business_tools')} business tools · "
+                f"{fresh.get('measurement_calls')} measurement calls · "
+                f"{fresh.get('captured_slices')}/{fresh.get('expected_slices')} slices "
+                f"(missing {fresh.get('missing_slices')}) · anchors {fresh.get('anchors')} · "
+                f"coverage {fresh.get('coverage')}"
+                + (" · provisional" if fresh.get("provisional") else "")
+            )
+        else:
+            lines.append(
+                f"refreshed effort unavailable ({status}); original close snapshot was provisional and remains the only reading"
+            )
+    return "\n".join(lines)
+
+
+def _render_delivery_projection(delivery: dict, prefix: str) -> list[str]:
+    lines = [
+        f"{prefix}: purpose={delivery.get('purpose')} · outcome={delivery.get('acquisition_outcome')} · "
+        f"usable={delivery.get('usable')} · first_pass={delivery.get('first_pass')} · "
+        f"first_pass_established={delivery.get('first_pass') not in (None, 'unknown', 'not_usable')} · "
+        f"unresolved_reason={delivery.get('unresolved_reason')}"
+    ]
+    lines.append(
+        f"  first_arrival={delivery.get('first_arrival')} · first_usable={delivery.get('first_usable')} · "
+        f"final_authoritative={delivery.get('final_authoritative')}"
+    )
+    incidents = delivery.get("incidents") or []
+    if incidents:
+        for incident in incidents:
+            lines.append(
+                f"  incident: obs={incident.get('observation_id')} phase={incident.get('phase')} "
+                f"causes={incident.get('causes')} source={incident.get('source')}"
+            )
+    else:
+        lines.append("  incidents: none")
+    for item in delivery.get("evidence") or []:
+        checks = item.get("contract_checks")
+        check_txt = (
+            f"{checks.get('source')} {checks.get('required_passed')}/{checks.get('required_total')} "
+            f"terminal={checks.get('terminal_pass')}"
+            if isinstance(checks, dict)
+            else "none"
+        )
+        lines.append(
+            f"  evidence {item.get('observation_id')}: stage={item.get('stage')} route={item.get('route')} "
+            f"acquisition={item.get('acquisition')} contract={item.get('contract')} checks={check_txt} "
+            f"receipt_problem={item.get('receipt_problem')} remediation={item.get('remediation')} "
+            f"causes={item.get('repair_causes')} arrival_at={item.get('arrival_at')} "
+            f"extracted_at={item.get('extracted_at')}"
+        )
+    return lines
+
+
+def render_report(result: dict) -> str:
+    if result.get("legacy"):
+        receipt = result["receipt"]
+        lines = [f"warning: {result.get('warning', LEGACY_ORCH_WARNING)}"]
+        if receipt.get("kind") == "round":
+            m = receipt.get("measures") or {}
+            by = m.get("by_outcome") or {}
+            usable = m.get("usable")
+            if usable is None:
+                usable = int(by.get("clean", 0)) + int(by.get("recovered", 0))
+            handed = m.get("handed_over")
+            clean = m.get("clean", by.get("clean", 0))
+            recovered = m.get("recovered", by.get("recovered", 0))
+            lines.append(
+                f"legacy orchestrate round {receipt.get('unit_id')}: outcome={receipt.get('outcome')} · "
+                f"{usable}/{handed} usable · clean {clean} · recovered {recovered}"
+            )
+            effort = receipt.get("effort") or {}
+            if effort.get("coverage") == "unavailable":
+                lines.append(f"legacy effort: unavailable ({effort.get('reason')})")
+            else:
+                lines.append(
+                    f"legacy effort: {effort.get('business_tools')} business tools, "
+                    f"{effort.get('measurement_calls')} measurement calls, "
+                    f"{format_active(effort.get('agent_active_s'))} active, coverage {effort.get('coverage')}"
+                )
+        else:
+            lines.append(
+                f"legacy orchestrate delivery {receipt.get('unit_id')}: outcome={receipt.get('outcome')} · "
+                f"purpose={receipt.get('purpose')}"
+            )
+        return "\n".join(lines)
+    if "receipt" in result:
+        receipt = result["receipt"]
+        if result.get("definition_version") == ORCH_DEF_V2 and receipt.get("kind") == "round":
+            return _render_v2_round_report(result)
+        if result.get("definition_version") == ORCH_DEF_V2 and receipt.get("kind") == "delivery":
+            return "\n".join(
+                _render_delivery_projection(
+                    {
+                        **receipt,
+                        "delivery_id": receipt.get("unit_id"),
+                    },
+                    f"orchestrate/2 delivery {receipt.get('unit_id')}",
+                )
+            )
+        if result.get("definition_version") == ORCH_DEF_V2 and "delivery" in result:
+            return "\n".join(
+                _render_delivery_projection(result["delivery"], f"orchestrate/2 delivery {result['unit_id']}")
+            )
+        return short_receipt_line(receipt)
+    if result.get("view") == "as_of_parent_close" and "delivery" in result:
+        lines = _render_delivery_projection(
+            result["delivery"],
+            f"orchestrate/2 delivery {result['unit_id']} · unresolved at round {result['parent_id']} close "
+            f"({result.get('parent_closed_at')}) · as_of_parent_close",
+        )
+        return "\n".join(lines)
+    if result.get("definition_version") == ORCH_DEF_V2 and "delivery" in result and result.get("view") == "live":
+        u = result["unit"]
+        lines = [
+            f"orchestrate/2 delivery {u['unit_id']}: {u['status']} · purpose={u.get('purpose')} · "
+            f"brief={u.get('brief_name')} · last_activity={u.get('last_activity')}"
+        ]
+        delivery = result["delivery"]
+        lines.append(f"  saved first_path_outcome={delivery.get('acquisition_outcome')} · first_pass={delivery.get('first_pass')}")
+        for item in delivery.get("evidence") or []:
+            lines.append(
+                f"  evidence {item.get('observation_id')}: stage={item.get('stage')} route={item.get('route')} "
+                f"acquisition={item.get('acquisition')} contract={item.get('contract')} "
+                f"receipt_problem={item.get('receipt_problem')}"
+            )
+        return "\n".join(lines)
+    u = result["unit"]
+    line = f"{u['workflow']} {u['kind']} {u['unit_id']}: {u['status']} · outcome={u.get('outcome')} · last_activity={u['last_activity']}"
+    pending = result.get("pending_deliveries") or []
+    if pending:
+        line += " · pending: " + ", ".join(
+            p["delivery_id"] + (f" ({p['brief_name']})" if p.get("brief_name") else "")
+            for p in pending
+        )
+    return line
+
+
+def render_friction(result: dict) -> str:
+    if result.get("workflow") != "orchestrate":
+        if not result["causes"]:
+            return f"{result['workflow']}: no documented friction in measured history"
+        lines = []
+        for c in result["causes"]:
+            lines.append(
+                f"{c['label']}: {c['affected_units']}/{c['population_units']} {c['unit_kind']} across "
+                f"{c['distinct_parents']}/{c['population_parents']} {c['parent_kind']}s · {', '.join(c['unit_ids'])}"
+            )
+        return "\n".join(lines)
+    population = result["population"]
+    units = population["units"]
+    parents = population["parents"]
+    legacy = result.get("excluded_legacy_rounds", 0)
+    lines = []
+    if parents == 0:
+        if legacy:
+            lines.append(f"No orchestrate/2 rounds; {legacy} legacy round{'s' if legacy != 1 else ''} excluded.")
+        else:
+            lines.append("No orchestrate/2 rounds.")
+        return "\n".join(lines)
+    sample = f"orchestrate/2 sample: {units} handovers across {parents} round{'s' if parents != 1 else ''}"
+    if legacy:
+        sample += f"; {legacy} legacy round{'s' if legacy != 1 else ''} excluded"
+    lines.append(sample + ".")
+    if not result["causes"]:
+        lines.append(f"No documented repair incidents in {units} measured handovers.")
+    else:
+        for c in result["causes"]:
+            ids = c["unit_ids"]
+            shown = ", ".join(ids[:5])
+            if len(ids) > 5:
+                shown += f", +{len(ids) - 5} more"
+            lines.append(
+                f"{c['label']}: {c['incidents']} incidents · {c['affected_units']}/{c['population_units']} handovers · "
+                f"{c['distinct_parents']}/{c['population_parents']} rounds · {shown}"
+            )
+    for outcome in result.get("outcomes") or []:
+        if not outcome.get("affected_units"):
+            continue
+        ids = outcome["unit_ids"]
+        shown = ", ".join(ids[:5])
+        if len(ids) > 5:
+            shown += f", +{len(ids) - 5} more"
+        lines.append(
+            f"{outcome['outcome']}: {outcome['affected_units']}/{outcome['population_units']} handovers · "
+            f"{outcome['distinct_parents']}/{outcome['population_parents']} rounds · {shown}"
+        )
+    partition = result.get("partition") or {}
+    lines.append(
+        f"unknown first-pass history: {partition.get('usable_unknown', 0)}/{units} handovers · "
+        f"recovered without established cause: {result.get('recovered_with_unknown_cause', 0)}/"
+        f"{partition.get('recovered', 0)} recovered handovers"
+    )
+    return "\n".join(lines)
+
+
+def render_compare(result: dict) -> str:
+    if result["workflow"] == "hunting":
+        def side(name: str, data: dict) -> str:
+            return (
+                f"{name} (n={data['sample_size']}): confirmed={data['confirmed_new_sends']} · "
+                f"yield={data['operational_yield']} · execution={data['execution_rate']} · "
+                f"tools/send={data['business_tools_per_confirmed_send']} · effort {data['effort']['available']}/{data['sample_size']}"
+            )
+        lines = [f"{result['workflow']} vs boundary {result['boundary']}", side("before", result["before"]), side("after", result["after"])]
+    else:
+        def side(name: str, data: dict) -> str:
+            by = data["by_outcome"]
+            repairs = data["repairs"]
+            effort = data["effort"]
+            parts = [
+                f"{name} (n={data['sample_size']}): usable={data['usable']}/{data['handed_over']}",
+                f"rate={data['usable_rate_of_handed_over']} clean_first={data['clean_first_pass_rate']}",
+                f"clean={by['clean']} recovered={by['recovered']} usable_unknown={by['usable_unknown']} "
+                f"partial={by['partial']} lost={by['lost']} unresolved={by['unresolved']} withdrawn={by['withdrawn']}",
+                f"repairs={repairs['incidents']} incidents on {repairs['affected_deliveries']}/{data['handed_over']} deliveries",
+                f"recovered_cause_unknown={data['recovered_with_unknown_cause']}",
+                "round_kinds=" + (json.dumps(data["round_kinds"], sort_keys=True) if data["round_kinds"] else "{}"),
+            ]
+            if effort["available"] == 0:
+                parts.append("direct effort unavailable")
+            else:
+                active_txt = "unavailable" if effort["agent_active_s"] is None else format_active(effort["agent_active_s"])
+                parts.append(
+                    f"direct effort {effort['available']}/{data['sample_size']} rounds · active={active_txt} "
+                    f"({effort['active_rounds']}/{effort['available']} rounds) · "
+                    f"business_tools={effort['business_tools']} · measurement_calls={effort['measurement_calls']} · "
+                    f"coverage={effort['coverage']}"
+                )
+            return " · ".join(parts)
+        lines = [f"{result['workflow']} vs boundary {result['boundary']} (orchestrate/2 only)"]
+        if result.get("excluded_legacy_rounds"):
+            by_side = result.get("excluded_legacy_rounds_by_side") or {}
+            lines.append(
+                f"legacy rounds excluded: {result['excluded_legacy_rounds']} "
+                f"(before {by_side.get('before', 0)}, after {by_side.get('after', 0)})"
+            )
+        lines.append(side("before", result["before"]))
+        lines.append(side("after", result["after"]))
+    if result.get("countermeasure"):
+        c = result["countermeasure"]
+        lines.append(f"countermeasure {c['metric']}: {c['before']} -> {c['after']}")
+    if result.get("expectation"):
+        lines.append(f"expectation: {result['expectation']}")
+    lines.append(result["note"])
+    return "\n".join(lines)
+
+
+def render_history(result: dict) -> str:
+    items = result["items"]
+    if not items:
+        return "no closed units yet"
+    lines = []
+    legacy_items = [
+        item for item in items
+        if item.get("workflow") == "orchestrate" and item.get("definition_version") != ORCH_DEF_V2
+    ]
+    if legacy_items:
+        lines.append(f"warning: {LEGACY_ORCH_WARNING}")
+    for item in items:
+        if item.get("workflow") == "orchestrate" and item.get("definition_version") != ORCH_DEF_V2:
+            if item.get("kind") == "round":
+                m = item.get("measures") or {}
+                by = m.get("by_outcome") or {}
+                usable = m.get("usable")
+                if usable is None:
+                    usable = int(by.get("clean", 0)) + int(by.get("recovered", 0))
+                handed = m.get("handed_over")
+                clean = m.get("clean", by.get("clean", 0))
+                recovered = m.get("recovered", by.get("recovered", 0))
+                effort = item.get("effort") or {}
+                if effort.get("coverage") == "unavailable":
+                    eff_txt = "legacy effort unavailable"
+                else:
+                    eff_txt = (
+                        f"legacy effort {effort.get('business_tools')} tools · "
+                        f"{format_active(effort.get('agent_active_s'))} active"
+                    )
+                lines.append(
+                    f"legacy orchestrate round {item.get('unit_id')}: {usable}/{handed} usable · clean {clean} · "
+                    f"recovered {recovered} · {eff_txt}"
+                )
+            else:
+                lines.append(
+                    f"legacy orchestrate {item.get('kind')} {item.get('unit_id')}: outcome={item.get('outcome')}"
+                )
+            continue
+        if item.get("workflow") == "orchestrate" and item.get("kind") == "round":
+            m = item.get("measures") or {}
+            by = m.get("by_outcome") or {}
+            effort = item.get("effort") or {}
+            if effort.get("coverage") == "unavailable":
+                eff_txt = "direct unavailable"
+            else:
+                active_txt = (
+                    "unavailable"
+                    if effort.get("agent_active_s") is None
+                    else format_active(effort.get("agent_active_s"))
+                )
+                eff_txt = (
+                    f"direct active {active_txt} · measurement calls {effort.get('measurement_calls')} · "
+                    f"coverage {effort.get('coverage')}"
+                    + (" · provisional" if effort.get("provisional") else "")
+                )
+            lines.append(
+                f"orchestrate/2 round {item.get('unit_id')}: {m.get('usable', 0)}/{m.get('handed_over', 0)} usable · "
+                f"clean {by.get('clean', 0)} · recovered {by.get('recovered', 0)} · "
+                f"usable_unknown {by.get('usable_unknown', 0)} · partial {by.get('partial', 0)} · "
+                f"lost {by.get('lost', 0)} · unresolved {by.get('unresolved', 0)} · "
+                f"repairs {(m.get('repairs') or {}).get('incidents', 0)} · {eff_txt}"
+            )
+        elif item.get("workflow") == "orchestrate" and item.get("kind") == "delivery":
+            lines.append(
+                f"orchestrate/2 delivery {item.get('unit_id')}: {item.get('outcome')} · "
+                f"first_pass={item.get('first_pass')} · repairs={len(item.get('incidents') or [])} · "
+                f"purpose={item.get('purpose')}"
+            )
+        else:
+            lines.append(short_receipt_line(item))
+    return "\n".join(lines)
 
 
 def render_human(command: str, result: dict, args: argparse.Namespace | None = None) -> str:
@@ -3965,36 +5605,9 @@ def render_human(command: str, result: dict, args: argparse.Namespace | None = N
     if command == "export":
         return f"exported {result['roots_exported']} {result['workflow']} roots (content-free) to {result['out_dir']}: {result['markdown']} and {result['json']}"
     if command == "friction":
-        if not result["causes"]:
-            return f"{result['workflow']}: no documented friction in measured history"
-        lines = []
-        for c in result["causes"]:
-            lines.append(
-                f"{c['label']}: {c['affected_units']}/{c['population_units']} {c['unit_kind']} across "
-                f"{c['distinct_parents']}/{c['population_parents']} {c['parent_kind']}s · {', '.join(c['unit_ids'])}"
-            )
-        return "\n".join(lines)
+        return render_friction(result)
     if command == "compare":
-        def side(name: str, data: dict) -> str:
-            if result["workflow"] == "hunting":
-                return (
-                    f"{name} (n={data['sample_size']}): confirmed={data['confirmed_new_sends']} · "
-                    f"yield={data['operational_yield']} · execution={data['execution_rate']} · "
-                    f"tools/send={data['business_tools_per_confirmed_send']} · effort {data['effort']['available']}/{data['sample_size']}"
-                )
-            return (
-                f"{name} (n={data['sample_size']}): usable={data['usable']}/{data['handed_over']} · "
-                f"clean={data['by_outcome']['clean']} recovered={data['by_outcome']['recovered']} · "
-                f"contributing={data['contributing_deliveries']} · effort {data['effort']['available']}/{data['sample_size']}"
-            )
-        lines = [f"{result['workflow']} vs boundary {result['boundary']}", side("before", result["before"]), side("after", result["after"])]
-        if result.get("countermeasure"):
-            c = result["countermeasure"]
-            lines.append(f"countermeasure {c['metric']}: {c['before']} -> {c['after']}")
-        if result.get("expectation"):
-            lines.append(f"expectation: {result['expectation']}")
-        lines.append(result["note"])
-        return "\n".join(lines)
+        return render_compare(result)
     if command == "status":
         lines = [
             f"config: {result['config']}",
@@ -4019,19 +5632,15 @@ def render_human(command: str, result: dict, args: argparse.Namespace | None = N
     if command == "resume":
         return f"{result['unit_id']}: {result['status']}"
     if command == "report":
-        if "receipt" in result:
-            return short_receipt_line(result["receipt"])
-        u = result["unit"]
-        return f"{u['workflow']} {u['kind']} {u['unit_id']}: {u['status']} · outcome={u.get('outcome')} · last_activity={u['last_activity']}"
+        return render_report(result)
     if command == "history":
-        if not result["items"]:
-            return "no closed units yet"
-        return "\n".join(short_receipt_line(r) for r in result["items"])
+        return render_history(result)
     if command == "open-items":
         if not result["items"]:
             return "no live units"
         return "\n".join(
             f"{u['workflow']} {u['kind']} {u['unit_id']}: {u['status']} · last_activity={u['last_activity']}"
+            + (f" · brief={u['brief_name']}" if u.get("brief_name") else "")
             for u in result["items"]
         )
     return json.dumps(result, indent=2, sort_keys=True)

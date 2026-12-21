@@ -70,8 +70,8 @@ class ExportTests(unittest.TestCase):
             "orchestrate", "handover", "--round", d, "--session", "s1", "--brief", str(brief)
         )["delivery_id"]
         self.run_json(
-            "orchestrate", "dispose", "--delivery", delivery, "--session", "s1",
-            "--disposition", "used_as_is", "--withdrawn",
+            "orchestrate", "resolve", "--delivery", delivery, "--session", "s1",
+            "--end", "withdrawn",
         )
         self.run_json(
             "orchestrate", "close", "--round", d, "--session", "s1",
@@ -101,7 +101,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(data2["units"][0]["receipt"]["unit_id"], d)
         self.assertEqual(len(data2["units"][0]["children"]), 1)
         md2 = Path(res2["markdown"]).read_text()
-        self.assertIn("used_as_is", md2)
+        self.assertIn("withdrawn", md2)
         self.assertNotIn("top secret brief", md2)
         # root content-free guarantee: no observation text/content fields
         self.assertNotIn("letter", json.dumps(data2).lower())

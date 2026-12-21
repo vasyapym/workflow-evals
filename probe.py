@@ -229,7 +229,7 @@ def union_ms(intervals: list[tuple[int, int]]) -> int:
 ADAPTER_COLLECTOR_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:[^\s'\"]*/)?(?:python3?\s+)?"
     r"(?:--json\s+)?[^\s'\"]*weval\s+(?:--json\s+)?(?:hunting|orchestrate)\s+"
-    r"(?:open|target|result|suspend|close|handover|receive|dispose|authority)\b"
+    r"(?:open|target|result|suspend|close|handover|resolve)\b"
 )
 ADAPTER_SHEET_RE = re.compile(r"workflow-evals[/\\]+docs[/\\]+adapters[/\\]+(?:hunting|orchestrate)\.md\b")
 ADAPTER_READ_CMD_RE = re.compile(
@@ -308,23 +308,13 @@ def compute_slice(
     assistant_intervals: list[tuple[int, int]] = []
     provisional_assistant: list[dict] = []
     unresolved_assistant_intervals: list[dict] = []
-    assistant_starts = [
-        (r["data_created"] or r["time_created"])
-        for r in msg_rows
-        if (r["data_created"] or r["time_created"]) is not None
-        and (r["data_created"] or r["time_created"]) < right
-    ]
-    latest_assistant_start = max(assistant_starts) if assistant_starts else None
     for r in msg_rows:
         start = r["data_created"] or r["time_created"]
         end = r["completed"]
         if start is None or start >= right or (end is not None and end <= left):
             continue
         if end is None:
-            is_close_turn = (
-                r["id"] == close_anchor["message_id"]
-                or (start >= left and start == latest_assistant_start)
-            )
+            is_close_turn = r["id"] == close_anchor["message_id"]
             if is_close_turn:
                 provisional_assistant.append({"message_id": r["id"], "clipped_to_right": True})
                 end = right
@@ -389,6 +379,10 @@ def compute_slice(
             "open": {k: state["open_anchor"][k] for k in ("message_id", "ordinal", "call_id", "status", "ran_ms")},
             "close": {k: close_anchor[k] for k in ("message_id", "ordinal", "call_id", "status", "ran_ms")},
         },
+        "slice_source": {
+            "open": state["open_anchor"]["key"],
+            "close": close_anchor["key"],
+        },
         "business_tools": len(executed_business),
         "business_tool_statuses": status_counts,
         "business_tools_with_unknown_status": len(unknown_status),
@@ -419,6 +413,99 @@ def compute_slice(
             ),
         ],
     }
+
+
+def find_anchor_by_key(con: sqlite3.Connection, session_id: str, key: str | None) -> dict | None:
+    """Recover one tool-part anchor row by its stable tool key."""
+    if not key:
+        return None
+    if key.startswith("call:"):
+        call_id = key[len("call:"):]
+        row = con.execute(
+            """
+            SELECT message_id, ordinal, call_id,
+                   json_extract(data, '$.state.status') AS status,
+                   json_extract(data, '$.time.created') AS part_created,
+                   json_extract(data, '$.time.ran') AS ran_ms,
+                   json_extract(data, '$.time.completed') AS completed_ms
+            FROM session_part
+            WHERE session_id = ? AND type = 'tool' AND call_id = ?
+            ORDER BY ordinal LIMIT 1
+            """,
+            (session_id, call_id),
+        ).fetchone()
+    elif key.startswith("row:"):
+        parts = key.split(":", 2)
+        if len(parts) != 3:
+            return None
+        try:
+            ordinal = int(parts[2])
+        except ValueError:
+            return None
+        row = con.execute(
+            """
+            SELECT message_id, ordinal, call_id,
+                   json_extract(data, '$.state.status') AS status,
+                   json_extract(data, '$.time.created') AS part_created,
+                   json_extract(data, '$.time.ran') AS ran_ms,
+                   json_extract(data, '$.time.completed') AS completed_ms
+            FROM session_part
+            WHERE session_id = ? AND type = 'tool' AND message_id = ? AND ordinal = ?
+            """,
+            (session_id, parts[1], ordinal),
+        ).fetchone()
+    else:
+        return None
+    if row is None:
+        return None
+    return {
+        "message_id": row["message_id"],
+        "ordinal": row["ordinal"],
+        "call_id": row["call_id"],
+        "tool_name": "shell",
+        "status": row["status"],
+        "part_created_ms": row["part_created"],
+        "ran_ms": row["ran_ms"],
+        "completed_ms": row["completed_ms"],
+        "key": key,
+        "source": "stored slice source key",
+    }
+
+
+def reread_stored_slice(
+    con: sqlite3.Connection,
+    summary: dict,
+    left_ms: int,
+    right_ms: int,
+    collector_phrases: tuple[str, ...] = ("weval",),
+) -> dict:
+    """Re-read a stored half-open slice from the current source snapshot.
+
+    Accepted only when both original boundary source rows are still present at
+    the same execution-start times; otherwise the caller treats the refresh as
+    unavailable rather than returning a smaller envelope.
+    """
+    session_id = summary.get("session_id")
+    if not session_id:
+        raise SystemExit("probe: stored slice summary lacks session_id")
+    anchors = summary.get("anchors") or {}
+    sources = summary.get("slice_source") or {}
+    open_src = anchors.get("open") or {}
+    close_src = anchors.get("close") or {}
+    open_key = sources.get("open") or (
+        tool_key(open_src.get("call_id"), open_src["message_id"], open_src["ordinal"]) if open_src.get("message_id") else None
+    )
+    close_key = sources.get("close") or (
+        tool_key(close_src.get("call_id"), close_src["message_id"], close_src["ordinal"]) if close_src.get("message_id") else None
+    )
+    open_row = find_anchor_by_key(con, session_id, open_key)
+    close_row = find_anchor_by_key(con, session_id, close_key)
+    if not open_row or open_row.get("ran_ms") != left_ms:
+        raise SystemExit("probe: original open boundary is not corroborated by the source snapshot")
+    if not close_row or close_row.get("ran_ms") != right_ms:
+        raise SystemExit("probe: original close boundary is not corroborated by the source snapshot")
+    state = {"session_id": session_id, "left_ms": left_ms, "open_anchor": open_row}
+    return compute_slice(con, state, close_row, collector_phrases=collector_phrases)
 
 
 def write_state(path: Path, state: dict) -> None:

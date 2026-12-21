@@ -1,19 +1,16 @@
 # Adding weval to a skill (opt-in only)
 
-weval is standalone. It is not embedded in the `orchestrate` or `hunting` skills, and those skills do not mention it. Add it to a skill **only on an explicit owner request**, and only to the skill named.
+weval is standalone. Both the `orchestrate` and `hunting` skills currently ship without weval and do not mention it. Add it to a skill **only on an explicit owner request**, and only to the skill named.
 
 If you are starting a fresh agent session, include the path to this file in the request, for example:
 
 > add weval to the hunting skill per `~/Documents/workflow-evals/docs/opt-in-skills.md`
 
-(or `add weval to the orchestrate skill ...`). A session started inside `~/Documents/workflow-evals` can also find this file from `AGENTS.md` and `README.md`.
-
-The patches in `docs/opt-in/` restore the pre-removal integration tested against the adapters on `main`:
-
-- `orchestrate-evals.patch` — restores the `Evals (default off)` block and boundary clauses in `SKILL.md`, `commands/o-reply.md`, `commands/o-open.md`, `commands/o-brief.md`, and the round-log line in `declarations/machines/new-mac.md`.
-- `hunting-evals.patch` — restores the `Evals (default off)` block and eval clauses in `SKILL.md`.
+A session started inside `~/Documents/workflow-evals` can also find this file from `AGENTS.md` and `README.md`.
 
 ## Hunting
+
+`docs/opt-in/hunting-evals.patch` restores the pre-removal hunting integration: the `Evals (default off)` block and eval clauses in `SKILL.md`. It is the remaining applicable restoration patch.
 
 ```sh
 cd ~/Documents/hunting
@@ -27,27 +24,17 @@ git diff
 
 ## Orchestrate
 
-```sh
-cd ~/Documents/orchestrate
-git apply --check ~/Documents/workflow-evals/docs/opt-in/orchestrate-evals.patch
-git apply ~/Documents/workflow-evals/docs/opt-in/orchestrate-evals.patch
-python3 ~/.config/opencode/skills/orchestrate/check.py decl
-git diff
-git add SKILL.md commands/o-open.md commands/o-brief.md commands/o-reply.md declarations/machines/new-mac.md
-git commit -m "evals: add weval integration"
-/usr/bin/git push origin main
-```
-
-Confirm `check.py decl` is green and the repo is clean and synced before reporting done.
+There is no orchestrate patch. Any future orchestrate integration requires an explicit owner request and fresh text written against the then-current five-command adapter (`open`, `handover`, `resolve`, `suspend`, `close`) in `docs/adapters/orchestrate.md`, with the normative definition in `docs/orchestrate-v2.md`. Do not restore the old pre-removal integration: it used the retired `receive`, `authority` and `dispose` commands.
 
 ## If a patch does not apply cleanly
 
 The skill files changed after the removal; do not force the patch. Read the current skill files and apply the same integration by hand, using:
 
-- `docs/adapters/orchestrate.md` and `docs/adapters/hunting.md` in this repo for the command contract;
-- `git -C ~/Documents/orchestrate show e393cc9` (removal of orchestrate integration) and `git -C ~/Documents/hunting show 74e9cfe` (removal of hunting integration) as the exact reference of what was removed.
+- `docs/adapters/hunting.md` in this repo for the hunting command contract;
+- `docs/adapters/orchestrate.md` and `docs/orchestrate-v2.md` for any future orchestrate integration;
+- `git -C ~/Documents/hunting show 74e9cfe` (removal of hunting integration) as the exact reference of what was removed.
 
-Keep this doc and the patches in sync if the adapter contract changes.
+Keep this doc and remaining applicable patches in sync if the adapter contract changes.
 
 ## Removing again
 
